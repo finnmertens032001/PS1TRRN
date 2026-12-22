@@ -65,6 +65,8 @@ export interface BakeWorldOptions {
   computeForest?: boolean;
   demFetcher?: (tile: TileCoord, decoder: ImageDecoder, signal?: AbortSignal) => Promise<DemTile>;
   imageryFetcher?: (tile: TileCoord, decoder: ImageDecoder, signal?: AbortSignal) => Promise<RgbaImage>;
+  /** Manual water mode: skip painting OSM water/coastlines/beach strips into baked imagery. */
+  manualWaterMode?: boolean;
   onProgress?: (progress: BakeProgress) => void;
   signal?: AbortSignal;
 }
@@ -297,6 +299,7 @@ export async function bakeWorld(opts: BakeWorldOptions): Promise<WorldData> {
         computeForest: opts.computeForest ?? true,
         demFetcher: opts.demFetcher,
         imageryFetcher: opts.imageryFetcher,
+        manualWaterMode: opts.manualWaterMode,
         signal,
         onPhase: (phase) => {
           emitProgress(
@@ -366,7 +369,7 @@ export async function bakeWorld(opts: BakeWorldOptions): Promise<WorldData> {
       tiles: results,
       stats: computeWorldStats(results),
     };
-    polishWorldWaterAndCoastlines(worldData);
+    polishWorldWaterAndCoastlines(worldData, { manualWaterMode: opts.manualWaterMode });
     worldData.stats = computeWorldStats(results);
     emitProgress(totalTiles, 'done', `World baked (${totalTiles} tiles).`);
     return worldData;

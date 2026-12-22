@@ -446,10 +446,26 @@ function smoothImageBuffer(
  * harbors inside known water, replaces unsure shoreline pixels with seamless beaches,
  * and replaces unsure inland water patches with biome-aware land.
  */
-export function polishWorldWaterAndCoastlines(world: WorldData): void {
+export function polishWorldWaterAndCoastlines(
+  world: WorldData,
+  opts?: { manualWaterMode?: boolean },
+): void {
   const gs = world.gridSize;
   const tiles = world.tiles;
   if (gs <= 0 || tiles.length === 0) return;
+
+  if (opts?.manualWaterMode) {
+    // Manual water mode: never paint OSM water/coastlines/beach strips into baked ground textures.
+    // Clear stale OSM water masks so land stays clean for the user's manual shapes.
+    for (const tile of tiles) {
+      if (!tile) continue;
+      tile.waterMask.data.fill(0);
+    }
+    if (world.stats) {
+      world.stats.waterRatio = 0;
+    }
+    return;
+  }
 
   const firstWm = tiles[0]?.waterMask;
   if (!firstWm || firstWm.width <= 0 || firstWm.height <= 0) return;

@@ -52,6 +52,18 @@ export function makeWaterBedTexture(tile: TileData): THREE.DataTexture {
   return tex;
 }
 
+export function makeManualWaterBedTexture(buf: Uint8Array, size: number): THREE.DataTexture {
+  const tex = new THREE.DataTexture(buf, size, size, THREE.RedFormat);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.flipY = true;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 /** Crops a crisp per-cell sub-texture from the parent tile's naturalized imagery. */
 export function makeCellHiResTexture(tile: TileData, cell: CellSpec): THREE.DataTexture {
   const src = tile.imagery.naturalized;

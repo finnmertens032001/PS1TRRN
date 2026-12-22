@@ -21,7 +21,7 @@ import type {
 } from '../data/types';
 import type { GroundBiomeId } from '../textures/groundData';
 
-export const WORLD_BAKE_VERSION = 4;
+export const WORLD_BAKE_VERSION = 5;
 export const WORLD_ZOOM = 13;
 export const WORLD_GRID_SIZE = 5;
 

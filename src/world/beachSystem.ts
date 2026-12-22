@@ -10,13 +10,14 @@ import type { WaterKind } from '../data/types';
 import {
   computeWaterCarveDeltaIndexed,
   createWaterCarveIndex,
+  evalAreaSurfaceY,
   pointInRingXZ,
   type WaterCarveBody,
   type WaterCarveIndex,
   type XZPt,
 } from '../terrain/waterModel';
 
-export const BEACH_TEX_SIZE = 64;
+export const BEACH_TEX_SIZE = 256;
 
 export type BeachType =
   | 'sand'
@@ -145,11 +146,11 @@ export function classifyBeachEnvironment(input: BeachEnvInput): BeachType {
   if (tempC <= -1.5 || regionalBiome === 'snow' || elevationM >= treeLineM * 0.92) {
     return 'ice';
   }
-  if (waterKind === 'wetland' || waterKind === 'drain' || waterKind === 'ditch') {
-    return 'mud';
-  }
   if (slopeDeg >= 16) {
     return 'stone';
+  }
+  if (waterKind === 'wetland' || waterKind === 'drain' || waterKind === 'ditch') {
+    return 'mud';
   }
   if (regionalBiome === 'arid') {
     return 'arid_sand';
@@ -402,7 +403,7 @@ export function buildBeachTextureData(opts: BuildBeachTextureOptions): Uint8Arra
             const sd = inside ? -edgeD : edgeD;
             bestAbs = edgeD;
             bestSigned = sd;
-            bestWaterY = body.waterY;
+            bestWaterY = evalAreaSurfaceY(body, wx, wz);
             bestKind = body.waterKind;
           }
         }
@@ -438,18 +439,19 @@ export function buildBeachTextureData(opts: BuildBeachTextureOptions): Uint8Arra
       const carveDelta = computeWaterCarveDeltaIndexed(wx, wz, baseH, carveIdx);
       const effectiveH = baseH - carveDelta;
       const aboveWaterM = Math.max(0, effectiveH - bestWaterY);
-      const heightFade = 1 - smoothstep01((aboveWaterM - profile.maxHeightAboveWaterM * 0.55) / (profile.maxHeightAboveWaterM * 0.65));
+      const maxH = profile.maxHeightAboveWaterM * 1.25;
+      const heightFade = 1 - smoothstep01((aboveWaterM - maxH * 0.55) / (maxH * 0.65));
       if (heightFade <= 0.01) continue;
 
       let alpha: number;
       if (bestSigned <= 0) {
         // Shallow submerged shore stays painted and fades into dark deep bed
-        alpha = 1 - smoothstep01((-bestSigned - 1.2) / 6.0);
+        alpha = 1 - smoothstep01((-bestSigned - 2.0) / 7.0);
       } else {
-        const edgeStart = profile.widthM * 0.62;
+        const edgeStart = profile.widthM * 0.68;
         alpha = 1 - smoothstep01((effDist - edgeStart) / Math.max(1.0, profile.widthM - edgeStart));
       }
-      alpha *= heightFade;
+      alpha = Math.min(1, alpha * 1.15) * heightFade;
       if (alpha <= 0.01) continue;
 
       // Wetness peaks right at/below waterline and dries up smoothly across the swash zone
@@ -464,9 +466,21 @@ export function buildBeachTextureData(opts: BuildBeachTextureOptions): Uint8Arra
       const dG = profile.dryRgb[1] + (profile.accentRgb[1] - profile.dryRgb[1]) * accentMix;
       const dB = profile.dryRgb[2] + (profile.accentRgb[2] - profile.dryRgb[2]) * accentMix;
 
-      const r = dR + (profile.wetRgb[0] - dR) * wetness;
-      const g = dG + (profile.wetRgb[1] - dG) * wetness;
-      const b = dB + (profile.wetRgb[2] - dB) * wetness;
+      let r = dR + (profile.wetRgb[0] - dR) * wetness;
+      let g = dG + (profile.wetRgb[1] - dG) * wetness;
+      let b = dB + (profile.wetRgb[2] - dB) * wetness;
+
+      // Subtle muted olive reed/sedge patches along shallow mud banks
+      if (beachType === 'mud' && bestSigned >= -0.8 && bestSigned <= 7.0) {
+        const band = 1 - Math.abs(bestSigned - 2.2) / 5.0;
+        const clump = valueNoiseSigned(wx + 31, wz - 17, 11) * 0.5 + 0.5;
+        const reedMix = clamp01((clump - 0.38) * 1.9) * clamp01(band) * 0.58;
+        if (reedMix > 0) {
+          r += (82 - r) * reedMix;
+          g += (96 - g) * reedMix;
+          b += (54 - b) * reedMix;
+        }
+      }
 
       const shade = 1 + speckle;
       const off = (z * texSize + x) * 4;

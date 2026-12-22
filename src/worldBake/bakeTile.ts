@@ -68,6 +68,8 @@ export interface BakeTileOptions {
   fallbackImagerySize?: number;
   demFetcher?: (tile: TileCoord, decoder: ImageDecoder, signal?: AbortSignal) => Promise<DemTile>;
   imageryFetcher?: (tile: TileCoord, decoder: ImageDecoder, signal?: AbortSignal) => Promise<RgbaImage>;
+  /** Manual water mode: skip protecting/painting OSM water into imagery. */
+  manualWaterMode?: boolean;
   signal?: AbortSignal;
   onPhase?: (phase: BakeProgressPhase) => void;
 }
@@ -309,6 +311,7 @@ export async function bakeTile(opts: BakeTileOptions): Promise<TileData> {
           farmlandEnabled: opts.farmlandEnabled ?? true,
           farmlandStrength: opts.farmlandStrength ?? 0.8,
           regionalBiome: regionalBiomeInfo.biome,
+          skipOsmWater: opts.manualWaterMode,
         });
   throwIfAborted(signal);
 

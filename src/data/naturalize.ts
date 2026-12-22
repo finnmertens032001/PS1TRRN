@@ -39,6 +39,8 @@ export interface NaturalizeOptions {
   farmlandEnabled?: boolean;
   farmlandStrength?: number;
   regionalBiome?: RegionalBiomeId;
+  /** Manual water mode: do not protect/rasterize OSM water features into waterMask. */
+  skipOsmWater?: boolean;
 }
 
 export interface NaturalizeStats {
@@ -1081,14 +1083,16 @@ export function naturalizeSatelliteBuffer(
         return { x: (f.x - tile.x) * w, y: (f.y - tile.y) * h };
       });
 
-    for (const wf of osm.water) {
-      const pts = proj(wf.points);
-      if (wf.isArea && pts.length >= 3) {
-        const inners = wf.innerPolygons?.map(proj);
-        rasterizeMultiPolygon(waterMask, w, h, pts, inners, 1, scratch);
-      } else {
-        const halfM = (wf.widthM ?? (wf.kind === 'river' ? 18 : wf.kind === 'canal' ? 12 : 5.5)) * 0.5;
-        rasterizePolyline(waterMask, w, h, pts, Math.max(1, halfM * pxPerMeter), 1);
+    if (!opts.skipOsmWater) {
+      for (const wf of osm.water) {
+        const pts = proj(wf.points);
+        if (wf.isArea && pts.length >= 3) {
+          const inners = wf.innerPolygons?.map(proj);
+          rasterizeMultiPolygon(waterMask, w, h, pts, inners, 1, scratch);
+        } else {
+          const halfM = (wf.widthM ?? (wf.kind === 'river' ? 18 : wf.kind === 'canal' ? 12 : 5.5)) * 0.5;
+          rasterizePolyline(waterMask, w, h, pts, Math.max(1, halfM * pxPerMeter), 1);
+        }
       }
     }
 

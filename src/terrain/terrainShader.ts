@@ -406,8 +406,8 @@ export function createTerrainMaterial(
             vec3 bGrainB = texture2D(uGrimeMap, vTerrainWorldPos.xz * 0.11 + vec2(0.41, 0.73)).rgb;
             vec3 bDetail = clamp(bGrainA * bGrainB * 2.1, vec3(0.76), vec3(1.22));
             vec3 beachCol = beachSample.rgb * mix(vec3(1.0), bDetail, 0.60);
-            ${hasWaterBed ? 'float deepSuppress = 1.0 - smoothstep(0.48, 0.88, wDepth);' : 'float deepSuppress = 1.0;'}
-            float beachMix = smoothstep(0.04, 0.72, bAlpha) * (0.30 + 0.70 * deepSuppress);
+            ${hasWaterBed ? 'float deepSuppress = 1.0 - smoothstep(0.68, 0.98, wDepth);' : 'float deepSuppress = 1.0;'}
+            float beachMix = smoothstep(0.02, 0.52, bAlpha) * (0.62 + 0.38 * deepSuppress);
             sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, beachCol, beachMix);
           }
           `

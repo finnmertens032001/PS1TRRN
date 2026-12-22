@@ -33,6 +33,7 @@ export interface HudCallbacks {
   onToggleNaturalize: () => void;
   onToggleRoads3d: () => void;
   onToggleBuildings3d: () => void;
+  onOpenWaterEditor?: () => void;
 }
 
 export class HudOverlay {
@@ -170,6 +171,7 @@ export class HudOverlay {
     this.carveBtn = this.makeBtn('Carve: ON', 'Toggle water and river carving', cb.onToggleCarve);
     this.waterBtn = this.makeBtn('WTR: ON', 'Toggle 3D water surfaces', cb.onToggleWater3d);
     this.waterDebugBtn = this.makeBtn('WTR DBG', 'Toggle water polygon debug overlay', cb.onToggleWaterDebug);
+    const waterEdBtn = this.makeBtn('WATER ED', 'Open manual Water Editor', () => cb.onOpenWaterEditor?.());
     this.natBtn = this.makeBtn('Nat: ON [G]', 'Toggle artificial/cloud removal from satellite tiles', cb.onToggleNaturalize);
     this.roadsBtn = this.makeBtn('Rds: OFF', 'Toggle 3D paved OSM roads and street lamps', cb.onToggleRoads3d);
     this.bldsBtn = this.makeBtn('Bld: OFF', 'Toggle 3D OSM buildings and chimney smoke', cb.onToggleBuildings3d);
@@ -181,7 +183,7 @@ export class HudOverlay {
     const resetQBtn = this.makeBtn('Reset Q', 'Reset quality fallback', cb.onResetQuality);
     const fpsBtn = this.makeBtn('FPS [O]', 'Toggle FPS readout', cb.onToggleFps);
     btnRow.append(
-      this.modeBtn, this.snapBtn, this.shadowBtn, this.carveBtn, this.waterBtn, this.waterDebugBtn, this.natBtn, this.roadsBtn, this.bldsBtn,
+      this.modeBtn, this.snapBtn, this.shadowBtn, this.carveBtn, this.waterBtn, waterEdBtn, this.waterDebugBtn, this.natBtn, this.roadsBtn, this.bldsBtn,
       this.bobBtn, this.audioBtn, this.debugBtn, tuneBtn, this.qualityBtn, resetQBtn, fpsBtn,
     );
 

@@ -332,6 +332,7 @@ export class CellVegetationSystem {
   private segments: [number, number, number] = [...DEFAULT_CELL_LOD_CONFIG.segments];
   private isWaterFn: ((wx: number, wz: number) => boolean) | null = null;
   private carveFn: ((wx: number, wz: number, baseH: number) => number) | null = null;
+  private ignoreTileWaterMask = false;
   private activeInstanceCount = 0;
   private activeTreeTris = 0;
   private activeTrunkTris = 0;
@@ -416,6 +417,7 @@ export class CellVegetationSystem {
     segments?: [number, number, number],
     isWaterAt?: (wx: number, wz: number) => boolean,
     carveFn?: (wx: number, wz: number, baseH: number) => number,
+    ignoreTileWaterMask = false,
   ): void {
     this.clearBatches();
     this.world = world;
@@ -425,6 +427,7 @@ export class CellVegetationSystem {
     this.segments = segments ? [...segments] : [...DEFAULT_CELL_LOD_CONFIG.segments];
     this.isWaterFn = isWaterAt ?? null;
     this.carveFn = carveFn ?? null;
+    this.ignoreTileWaterMask = ignoreTileWaterMask;
     this.fields = world.tiles.map((t) => ({
       tile: t.coord,
       size: t.forest.size,
@@ -475,6 +478,18 @@ export class CellVegetationSystem {
     if (!tile) return { biome: 'temperate', nearWater: false };
 
     let nearWater = false;
+    if (this.ignoreTileWaterMask) {
+      if (this.isWaterFn) {
+        const probe = 18;
+        nearWater =
+          this.isWaterFn(wx, wz) ||
+          this.isWaterFn(wx + probe, wz) ||
+          this.isWaterFn(wx - probe, wz) ||
+          this.isWaterFn(wx, wz + probe) ||
+          this.isWaterFn(wx, wz - probe);
+      }
+      return { biome: tile.biomeMap.regionalBiome, nearWater };
+    }
     const wm = tile.waterMask;
     if (wm && wm.width > 0 && wm.height > 0 && wm.data.length >= wm.width * wm.height) {
       const cx = clamp(Math.floor((fx - gx) * wm.width), 0, wm.width - 1);

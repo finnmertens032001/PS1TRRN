@@ -50,6 +50,7 @@ export function stepPlayer(
   dtRaw: number,
   flatGroundY?: number,
   forestEnv?: ForestCollisionEnv,
+  speedScale = 1,
 ): void {
   const dt = clamp(dtRaw, 0, 0.05);
   const inp = controls.input;
@@ -117,8 +118,8 @@ export function stepPlayer(
     return;
   }
 
-  // Walking/running speed with slope check & thick undergrowth slowdown
-  let speed = inp.run ? cfg.RUN_SPEED_MPS : cfg.WALK_SPEED_MPS;
+  // Walking/running speed with slope check, thick undergrowth slowdown, and optional water wade scale
+  let speed = (inp.run ? cfg.RUN_SPEED_MPS : cfg.WALK_SPEED_MPS) * speedScale;
   if (cfg.ENABLE_TREE_COLLISION && cfg.ENABLE_DENSE_FOREST && forestEnv?.shrubDensityAt) {
     const shrub = forestEnv.shrubDensityAt(state.x, state.z);
     if (shrub > 0.25) {

@@ -17,6 +17,13 @@ import {
   type ResolvedWaterRiver,
   type XZPt,
 } from '../terrain/waterModel';
+import {
+  buildExactAreaMeshData,
+  buildExactRiverMeshData,
+  MAX_VERTS_PER_WATER_MESH,
+  splitWaterBuffersIntoBatches,
+  type ExactWaterMeshData,
+} from '../waterEditor/manualResolver';
 import type { WaterTextureSet } from '../textures/water';
 import type { CelestialState } from './celestial';
 import { WaterMeshDetector, type WaterMeshBounds } from './waterMeshDetector';
@@ -32,6 +39,7 @@ interface ChunkWaterBuffer {
   pos: Float32Array;
   uv: Float32Array;
   shore: Float32Array;
+  flow?: Float32Array;
   idx: Uint32Array;
   samples: WaterSamplePoint[];
   areas: ResolvedWaterArea[];
@@ -104,10 +112,12 @@ export class WaterSystem {
   readonly detector = new WaterMeshDetector();
   private readonly group = new THREE.Group();
   private readonly mesh: THREE.Mesh;
+  private readonly extraMeshes: THREE.Mesh[] = [];
   private readonly mergedGeo: THREE.BufferGeometry;
   private readonly surfaceMat: THREE.MeshLambertMaterial;
   private readonly chunkBuffers = new Map<string, ChunkWaterBuffer>();
   private readonly chunkInputs = new Map<string, { areas: ResolvedWaterArea[]; rivers: ResolvedWaterRiver[]; sampleH?: SamplePreCarveFn }>();
+  private manualExactMode = false;
   private onBoundsChangedCb?: (bounds: WaterMeshBounds) => void;
   private readonly uSkyReflect = { value: new THREE.Color(0xbcd4e8) };
   private readonly uSunDir = { value: new THREE.Vector3(0.4, 0.7, 0.3) };
@@ -125,6 +135,7 @@ export class WaterSystem {
     this.mergedGeo.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
     this.mergedGeo.setAttribute('uv', new THREE.Float32BufferAttribute([], 2));
     this.mergedGeo.setAttribute('aShore', new THREE.Float32BufferAttribute([], 1));
+    this.mergedGeo.setAttribute('aFlow', new THREE.Float32BufferAttribute([], 1));
 
     // Opaque material using Bayer 4x4 alpha-test discard at shoreline for zero transparent overdraw
     this.surfaceMat = new THREE.MeshLambertMaterial({
@@ -137,7 +148,7 @@ export class WaterSystem {
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -2,
     });
-    this.surfaceMat.customProgramCacheKey = () => 'psx-water-merged-v2';
+    this.surfaceMat.customProgramCacheKey = () => 'psx-water-merged-v3';
     this.surfaceMat.onBeforeCompile = (shader) => {
       shader.uniforms.uSkyReflect = this.uSkyReflect;
       shader.uniforms.uSunDir = this.uSunDir;
@@ -151,14 +162,17 @@ export class WaterSystem {
           '#include <common>',
           `#include <common>
           attribute float aShore;
+          attribute float aFlow;
           varying vec3 vWaterWorldPos;
-          varying float vShore;`,
+          varying float vShore;
+          varying float vFlow;`,
         )
         .replace(
           '#include <project_vertex>',
           `#include <project_vertex>
           vWaterWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
-          vShore = aShore;`,
+          vShore = aShore;
+          vFlow = aFlow;`,
         );
 
       shader.fragmentShader = shader.fragmentShader
@@ -173,6 +187,7 @@ export class WaterSystem {
           uniform vec2 uWaterScroll;
           varying vec3 vWaterWorldPos;
           varying float vShore;
+          varying float vFlow;
           float bayer4(vec2 p) {
             vec2 q = mod(floor(p), 4.0);
             float i = q.x + q.y * 4.0;
@@ -203,18 +218,28 @@ export class WaterSystem {
             if (shoreAlpha < bayer4(gl_FragCoord.xy)) discard;
           }
           #ifdef USE_MAP
-            vec2 scrolledUv = vMapUv + uWaterScroll;
+            vec2 flowUv = vFlow > 0.01
+              ? vec2(0.0, -uWaterTime * 0.14 * vFlow)
+              : uWaterScroll;
+            vec2 scrolledUv = vMapUv + flowUv;
             vec4 sampledDiffuseColor = texture2D(map, scrolledUv);
             diffuseColor *= sampledDiffuseColor;
           #endif
           vec3 vDir = normalize(cameraPosition - vWaterWorldPos);
-          float fresnel = pow(1.0 - max(vDir.y, 0.0), 3.0);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uSkyReflect, clamp(0.10 + fresnel * 0.32, 0.0, 0.42));
-          // Shoreline foam rim only within 600 m
-          if (camDist < 600.0 && vShore < 0.22) {
-            float wave = 0.5 + 0.5 * sin(uWaterTime * 2.2 + vWaterWorldPos.x * 0.35 + vWaterWorldPos.z * 0.27);
-            float foamMask = smoothstep(0.22, 0.02, vShore) * (0.45 + 0.55 * wave) * (1.0 - smoothstep(420.0, 600.0, camDist));
-            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.84, 0.89, 0.88), foamMask * 0.55);
+          bool isUnderwaterView = vDir.y < 0.0;
+          if (isUnderwaterView) {
+            float upAngle = clamp(-vDir.y, 0.0, 1.0);
+            vec3 brightSurface = mix(vec3(0.09, 0.30, 0.36), uSkyReflect * vec3(0.68, 0.92, 0.98), pow(upAngle, 1.4));
+            diffuseColor.rgb = mix(diffuseColor.rgb * vec3(0.55, 0.88, 0.95), brightSurface, 0.62);
+          } else {
+            float fresnel = pow(1.0 - max(vDir.y, 0.0), 3.0);
+            diffuseColor.rgb = mix(diffuseColor.rgb, uSkyReflect, clamp(0.10 + fresnel * 0.32, 0.0, 0.42));
+            // Shoreline foam rim only within 600 m
+            if (camDist < 600.0 && vShore < 0.22) {
+              float wave = 0.5 + 0.5 * sin(uWaterTime * 2.2 + vWaterWorldPos.x * 0.35 + vWaterWorldPos.z * 0.27);
+              float foamMask = smoothstep(0.22, 0.02, vShore) * (0.45 + 0.55 * wave) * (1.0 - smoothstep(420.0, 600.0, camDist));
+              diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.84, 0.89, 0.88), foamMask * 0.55);
+            }
           }`,
         )
         .replace(
@@ -254,6 +279,7 @@ export class WaterSystem {
   setQuality(q: 0 | 1 | 2): void {
     if (this.quality === q) return;
     this.quality = q;
+    if (this.manualExactMode) return;
     for (const [key, inp] of this.chunkInputs.entries()) {
       const buf = this.buildChunkBuffer(inp.areas, inp.rivers, q, inp.sampleH);
       if (buf) {
@@ -275,7 +301,70 @@ export class WaterSystem {
   }
 
   getDrawCalls(): number {
-    return this.group.visible && this.mesh.visible && this.triCount > 0 ? 1 : 0;
+    if (!this.group.visible || this.triCount <= 0) return 0;
+    return (this.mesh.visible ? 1 : 0) + this.extraMeshes.length;
+  }
+
+  /**
+   * Loads exact manual water bodies with ZERO vertex caps or silent drops.
+   * Automatically splits geometry across multiple meshes when exceeding batch size.
+   */
+  setManualChunkResolved(
+    key: string,
+    areas: ReadonlyArray<ResolvedWaterArea>,
+    rivers: ReadonlyArray<ResolvedWaterRiver>,
+  ): void {
+    this.manualExactMode = true;
+    if (areas.length === 0 && rivers.length === 0) {
+      this.removeChunk(key);
+      return;
+    }
+    const parts: ExactWaterMeshData[] = [];
+    const samples: WaterSamplePoint[] = [];
+
+    for (const a of areas) {
+      const mesh = buildExactAreaMeshData(a);
+      if (mesh.idx.length > 0) {
+        parts.push(mesh);
+        const vc = mesh.pos.length / 3;
+        const step = Math.max(1, Math.floor(vc / 24));
+        for (let i = 0; i < vc && samples.length < 48; i += step) {
+          samples.push({ x: mesh.pos[i * 3], y: mesh.pos[i * 3 + 1], z: mesh.pos[i * 3 + 2] });
+        }
+      }
+    }
+
+    for (const r of rivers) {
+      const mesh = buildExactRiverMeshData(r);
+      if (mesh.idx.length > 0) {
+        parts.push(mesh);
+        for (let i = 0; i < r.pts.length && samples.length < 64; i += 2) {
+          samples.push({ x: r.pts[i].x, y: r.ys[i], z: r.pts[i].z });
+        }
+      }
+    }
+
+    const merged = splitWaterBuffersIntoBatches(parts, Number.MAX_SAFE_INTEGER)[0];
+    if (!merged || merged.idx.length === 0) {
+      this.removeChunk(key);
+      return;
+    }
+
+    const buf: ChunkWaterBuffer = {
+      pos: merged.pos,
+      uv: merged.uv,
+      shore: merged.shore,
+      flow: merged.flow,
+      idx: merged.idx,
+      samples,
+      areas: areas.slice(),
+      rivers: rivers.slice(),
+    };
+    this.chunkInputs.set(key, { areas: areas.slice(), rivers: rivers.slice() });
+    this.chunkBuffers.set(key, buf);
+    const dirtyBounds = this.detector.setChunkMesh(key, buf.pos, buf.idx);
+    if (dirtyBounds) this.onBoundsChangedCb?.(dirtyBounds);
+    this.dirty = true;
   }
 
   setChunkResolved(
@@ -467,53 +556,69 @@ export class WaterSystem {
     };
   }
 
+  private disposeExtraMeshes(): void {
+    for (const m of this.extraMeshes) {
+      this.group.remove(m);
+      m.geometry.dispose();
+    }
+    this.extraMeshes.length = 0;
+  }
+
+  private applyBatchToGeometry(geo: THREE.BufferGeometry, batch: ExactWaterMeshData): void {
+    const vertCount = batch.pos.length / 3;
+    const nrm = new Float32Array(vertCount * 3);
+    for (let i = 1; i < nrm.length; i += 3) nrm[i] = 1;
+    geo.setAttribute('position', new THREE.BufferAttribute(batch.pos, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(batch.uv, 2));
+    geo.setAttribute('aShore', new THREE.BufferAttribute(batch.shore, 1));
+    geo.setAttribute('aFlow', new THREE.BufferAttribute(batch.flow, 1));
+    geo.setIndex(new THREE.BufferAttribute(batch.idx, 1));
+    geo.setDrawRange(0, batch.idx.length);
+    geo.computeBoundingSphere();
+  }
+
   private rebuildMergedIfDirty(): void {
     if (!this.dirty) return;
     this.dirty = false;
+    this.disposeExtraMeshes();
 
-    let totalVerts = 0;
-    let totalIdx = 0;
+    const parts: ExactWaterMeshData[] = [];
     for (const b of this.chunkBuffers.values()) {
-      totalVerts += b.pos.length / 3;
-      totalIdx += b.idx.length;
+      if (b.idx.length === 0 || b.pos.length === 0) continue;
+      parts.push({
+        pos: b.pos,
+        uv: b.uv,
+        shore: b.shore,
+        flow: b.flow ?? new Float32Array(b.pos.length / 3),
+        idx: b.idx,
+      });
     }
 
-    if (totalIdx === 0 || totalVerts === 0) {
+    const batches = splitWaterBuffersIntoBatches(parts, MAX_VERTS_PER_WATER_MESH);
+    if (batches.length === 0) {
       this.mergedGeo.setDrawRange(0, 0);
       this.triCount = 0;
       this.mesh.visible = false;
       return;
     }
 
-    const pos = new Float32Array(totalVerts * 3);
-    const uv = new Float32Array(totalVerts * 2);
-    const shore = new Float32Array(totalVerts);
-    const idx = new Uint32Array(totalIdx);
+    this.applyBatchToGeometry(this.mergedGeo, batches[0]);
+    this.mesh.visible = true;
+    let totalIdx = batches[0].idx.length;
 
-    let vOff = 0;
-    let iOff = 0;
-    for (const b of this.chunkBuffers.values()) {
-      pos.set(b.pos, vOff * 3);
-      uv.set(b.uv, vOff * 2);
-      shore.set(b.shore, vOff);
-      for (let i = 0; i < b.idx.length; i++) idx[iOff + i] = b.idx[i] + vOff;
-      vOff += b.pos.length / 3;
-      iOff += b.idx.length;
+    for (let bi = 1; bi < batches.length; bi++) {
+      const geo = new THREE.BufferGeometry();
+      this.applyBatchToGeometry(geo, batches[bi]);
+      const extra = new THREE.Mesh(geo, this.surfaceMat);
+      extra.name = `merged-water-${bi}`;
+      extra.frustumCulled = false;
+      this.group.add(extra);
+      this.extraMeshes.push(extra);
+      totalIdx += batches[bi].idx.length;
     }
 
-    const nrm = new Float32Array(totalVerts * 3);
-    for (let i = 1; i < nrm.length; i += 3) nrm[i] = 1; // flat upward water normal
-
-    this.mergedGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    this.mergedGeo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
-    this.mergedGeo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    this.mergedGeo.setAttribute('aShore', new THREE.BufferAttribute(shore, 1));
-    this.mergedGeo.setIndex(new THREE.BufferAttribute(idx, 1));
-    this.mergedGeo.setDrawRange(0, totalIdx);
-    this.mergedGeo.computeBoundingSphere();
-
     this.triCount = totalIdx / 3;
-    this.mesh.visible = true;
   }
 
   getNearbyWaterDistance(px: number, pz: number): number {
@@ -562,6 +667,8 @@ export class WaterSystem {
     this.chunkBuffers.clear();
     this.chunkInputs.clear();
     this.detector.clear();
+    this.manualExactMode = false;
+    this.disposeExtraMeshes();
     this.dirty = true;
     this.rebuildMergedIfDirty();
   }

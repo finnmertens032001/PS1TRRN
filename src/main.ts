@@ -30,6 +30,8 @@ import { DEFAULT_CELL_LOD_CONFIG } from './worldCells/types';
 import { PreviewScreen } from './previewScreen/previewScreen';
 import type { PickedSpawn } from './previewScreen/dioramaBuilder';
 import type { WorldData } from './worldBake/types';
+import { WaterEditor } from './waterEditor/waterEditor';
+import { createEmptyWaterDoc, type WaterEditorDocument } from './waterEditor/types';
 
 const isSoftwareGl = (() => {
   const gl = document.createElement('canvas').getContext('webgl2');
@@ -118,6 +120,14 @@ const tuningState: TuningState = { ambientScale: 1.0, sunScale: 1.0, cloudCovera
 let origin = createWorldOrigin(CONFIG.DEFAULT_LAT, CONFIG.DEFAULT_LON, CONFIG.CHUNK_ZOOM);
 const player: PlayerState = { x: 0, y: 1200, z: 0, vy: 0, grounded: false, waitingForTerrain: true, slopeDeg: 0 };
 const _playerVec = new THREE.Vector3();
+const underwaterOverlay = document.createElement('div');
+underwaterOverlay.style.cssText =
+  'position:fixed;inset:0;pointer-events:none;z-index:2;display:none;' +
+  'background:radial-gradient(circle at 50% 45%, rgba(16,86,102,0.28) 0%, rgba(10,48,60,0.52) 100%);';
+document.body.appendChild(underwaterOverlay);
+const _underwaterFogColor = new THREE.Color(0x144550);
+let waterMoveState: 'dry' | 'wade' | 'swim' = 'dry';
+let cameraUnderwater = false;
 
 const cellWorld = new CellWorldManager(
   scene,
@@ -135,6 +145,21 @@ const cellWorld = new CellWorldManager(
 const preview = new PreviewScreen(document.body, lowRes.width / lowRes.height, {
   onLoadCoords: (lat, lon, forceRebake) => startBoundedWorld(lat, lon, forceRebake),
   onEnterWorld: (bakedWorld, spawn) => enterBoundedWorld(bakedWorld, spawn),
+});
+let activeWorldData: WorldData | null = null;
+let activeWaterDoc: WaterEditorDocument | null = null;
+const waterEditor = new WaterEditor(document.body, {
+  onLoadCoords: (lat, lon, forceRebake) => startBoundedWorld(lat, lon, forceRebake),
+  onGenerate: (bakedWorld, doc) => {
+    activeWaterDoc = doc;
+    waterEditor.hide();
+    const b = bakedWorld.worldBounds;
+    const cx = (b.minX + b.maxX) * 0.5;
+    const cz = (b.minZ + b.maxZ) * 0.5;
+    const wy = bakedWorld.stats.minElevationM;
+    const ll = worldToLatLon(cx, cz, bakedWorld.origin);
+    enterBoundedWorld(bakedWorld, { wx: cx, wy, wz: cz, lat: ll.lat, lon: ll.lon });
+  },
 });
 
 const SHADOW_ORDER: ShadowMode[] = ['OFF', 'BLOB', 'REAL'];
@@ -225,6 +250,15 @@ const hud = new HudOverlay(hudRoot, {
     hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
     world.applyOsmVisibilityFlags();
   },
+  onOpenWaterEditor: () => {
+    if (!activeWorldData) {
+      hud.setError('Load a bounded world first to open the Water Editor');
+      return;
+    }
+    if (document.pointerLockElement) document.exitPointerLock?.();
+    controls.flyMode = false;
+    waterEditor.open(activeWorldData);
+  },
 });
 
 const tuning = new TuningPanel(hudRoot, CONFIG, tuningState, {
@@ -305,6 +339,7 @@ function startBoundedWorld(lat: number, lon: number, forceRebake: boolean): void
   const signal = bakeAbort.signal;
   if (document.pointerLockElement) document.exitPointerLock?.();
   boundedActive = false;
+  waterEditor.hide();
   chunkManager.setVisible(false);
   cellWorld.setVisible(false);
   world.setTerrainMode(false);
@@ -319,12 +354,15 @@ function startBoundedWorld(lat: number, lon: number, forceRebake: boolean): void
     zoom: CONFIG.CHUNK_ZOOM,
     forceRebake,
     config: CONFIG,
+    manualWaterMode: true,
     signal,
     onProgress: (p) => preview.setProgress(p),
   })
     .then(({ world: bakedWorld, fromCache }) => {
       if (signal.aborted || disposed) return;
-      preview.showWorld(bakedWorld, fromCache);
+      activeWorldData = bakedWorld;
+      preview.hide();
+      waterEditor.open(bakedWorld, fromCache);
     })
     .catch((err) => {
       if (signal.aborted || disposed) return;
@@ -333,13 +371,20 @@ function startBoundedWorld(lat: number, lon: number, forceRebake: boolean): void
 }
 
 function enterBoundedWorld(bakedWorld: WorldData, spawn: PickedSpawn): void {
+  activeWorldData = bakedWorld;
+  const manualDoc = activeWaterDoc ?? createEmptyWaterDoc(bakedWorld);
   origin = bakedWorld.origin;
   boundedActive = true;
   mode = 'terrain';
   world.resetForOrigin();
   chunkManager.setVisible(false);
   testScene.setVisible(false);
-  cellWorld.loadWorld(bakedWorld, CONFIG.ENABLE_RELIEF_BOOST ? CONFIG.RELIEF_BOOST_SCALE : 1);
+  cellWorld.loadWorld(
+    bakedWorld,
+    CONFIG.ENABLE_RELIEF_BOOST ? CONFIG.RELIEF_BOOST_SCALE : 1,
+    undefined,
+    manualDoc,
+  );
   cellWorld.setVisible(true);
   world.setTerrainMode(true);
   preview.hide();
@@ -430,6 +475,7 @@ function cycleDebugView(): void {
   hud.setDebugViewLabel(debugViewMode, DEBUG_VIEW_LABELS[debugViewMode]);
 }
 window.addEventListener('keydown', (e) => {
+  if (waterEditor.isActive) return;
   if (e.code !== 'KeyB' || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
   const tag = (e.target as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -516,6 +562,12 @@ function tick(): void {
   elapsed += dt;
   smoothedFps = smoothedFps * 0.9 + (1 / dt) * 0.1;
 
+  if (waterEditor.isActive) {
+    if (isSoftwareGl) rafId = window.setTimeout(tick, 120);
+    else rafId = requestAnimationFrame(tick);
+    return;
+  }
+
   if (preview.isActive) {
     preview.render(renderer, lowRes, post, elapsed);
     if (isSoftwareGl) afterDraw(tick);
@@ -524,9 +576,87 @@ function tick(): void {
   }
 
   let borderFade = 0;
+  waterMoveState = 'dry';
   if (mode === 'terrain') {
     if (boundedActive) {
-      stepPlayer(player, controls, _boundedSampler, CONFIG, dt, undefined, _forestEnv);
+      const waterYHere = cellWorld.getWaterHeightAt(player.x, player.z);
+      const groundHere = cellWorld.heightAt(player.x, player.z);
+      const waterDepth = waterYHere !== null && groundHere !== null ? waterYHere - groundHere : 0;
+
+      if (!controls.flyMode && waterYHere !== null && groundHere !== null && waterDepth > 1.25) {
+        // Swimming mode: buoyancy floats head near surface; Space surfaces, Q/C dives
+        waterMoveState = 'swim';
+        const inp = controls.input;
+        const fwdX = -Math.sin(controls.yaw);
+        const fwdZ = -Math.cos(controls.yaw);
+        const rightX = Math.cos(controls.yaw);
+        const rightZ = -Math.sin(controls.yaw);
+        let mx = 0;
+        let mz = 0;
+        if (inp.forward) { mx += fwdX; mz += fwdZ; }
+        if (inp.back) { mx -= fwdX; mz -= fwdZ; }
+        if (inp.right) { mx += rightX; mz += rightZ; }
+        if (inp.left) { mx -= rightX; mz -= rightZ; }
+        const mag = Math.hypot(mx, mz);
+        if (mag > 0) { mx /= mag; mz /= mag; }
+
+        const swimSpeed = (inp.run ? CONFIG.RUN_SPEED_MPS : CONFIG.WALK_SPEED_MPS) * (inp.run ? 0.48 : 0.56);
+        const nx = player.x + mx * swimSpeed * dt;
+        const nz = player.z + mz * swimSpeed * dt;
+        const nextGround = cellWorld.heightAt(nx, nz);
+        const nextWater = cellWorld.getWaterHeightAt(nx, nz);
+        // Allow swimming out onto a gentle shore bank without blocking the player
+        if (nextGround === null || nextGround <= player.y - 0.35 || nextWater !== null) {
+          player.x = nx;
+          player.z = nz;
+        }
+
+        const curGround = cellWorld.heightAt(player.x, player.z) ?? groundHere;
+        const curWater = cellWorld.getWaterHeightAt(player.x, player.z) ?? waterYHere;
+        const surfaceEyeY = curWater + 0.42;
+        const diveSpeed = 3.2;
+
+        if (inp.jump) {
+          player.vy += (diveSpeed - player.vy) * Math.min(1, dt * 6);
+        } else if (inp.descend) {
+          player.vy += (-diveSpeed - player.vy) * Math.min(1, dt * 6);
+        } else if (player.y > surfaceEyeY + 0.05) {
+          // Gently settle down toward surface level
+          player.vy += (-2.2 - player.vy) * Math.min(1, dt * 4);
+        } else if (player.y < surfaceEyeY - 0.12) {
+          // Soft positive buoyancy floats diver smoothly back up unless diving
+          const buoy = Math.min(2.4, (surfaceEyeY - player.y) * 1.4);
+          player.vy += (buoy - player.vy) * Math.min(1, dt * 2.5);
+        } else {
+          player.vy *= Math.max(0, 1 - dt * 5);
+        }
+
+        player.y += player.vy * dt;
+        const minEyeY = curGround + 0.55;
+        const maxEyeY = curWater + 0.58;
+        if (player.y < minEyeY) {
+          player.y = minEyeY;
+          if (player.vy < 0) player.vy = 0;
+        } else if (player.y > maxEyeY) {
+          player.y = maxEyeY;
+          if (player.vy > 0) player.vy = 0;
+        }
+        player.grounded = false;
+        player.waitingForTerrain = false;
+        player.stepEvent = false;
+        player.bobOffsetY = Math.sin(elapsed * 2.1) * 0.06;
+        player.moveSpeed = swimSpeed * mag;
+      } else {
+        // Dry land or shallow wading (depth 0.15..1.25 m slows movement, feet stay on the bed)
+        let wadeScale = 1.0;
+        if (!controls.flyMode && waterDepth > 0.15) {
+          waterMoveState = 'wade';
+          const wt = clamp((waterDepth - 0.15) / 1.1, 0, 1);
+          wadeScale = 1.0 - wt * 0.42;
+        }
+        stepPlayer(player, controls, _boundedSampler, CONFIG, dt, undefined, _forestEnv, wadeScale);
+      }
+
       const cl = cellWorld.clampPlayerToBorder(player.x, player.z);
       player.x = cl.x;
       player.z = cl.z;
@@ -571,6 +701,11 @@ function tick(): void {
   const pal = wf.palette;
   const fogScale = Math.max(0.25, CONFIG.FOG_DENSITY);
 
+  // Check if camera eye is submerged below the water surface
+  const camWaterY = boundedActive && mode === 'terrain' ? cellWorld.getWaterHeightAt(camera.position.x, camera.position.z) : null;
+  cameraUnderwater = camWaterY !== null && camera.position.y < camWaterY;
+  underwaterOverlay.style.display = cameraUnderwater ? 'block' : 'none';
+
   // Deep forest interior atmosphere: dim light & closer cozy forest haze under thick canopy
   const groundAtPlayer =
     mode === 'terrain'
@@ -583,15 +718,22 @@ function tick(): void {
       ? clamp((wf.forestCover - 0.30) / 0.60, 0, 1) * canopyHeightFade
       : 0;
 
-  fog.color.setHex(pal.fog).lerp(_forestFogTint, canopyDim * 0.42 * (1 - wf.celestial.nightFactor * 0.6));
-  const baseFogNear = (mode === 'terrain' ? (boundedActive ? 520 : CONFIG.FOG_START_M) : 14) / fogScale;
-  const baseFogFar = (mode === 'terrain' ? (boundedActive ? 2900 : CONFIG.FOG_END_M) : 68) / fogScale;
-  fog.near = baseFogNear * (1 - canopyDim * 0.72) * (1 - borderFade * 0.75);
-  fog.far = baseFogFar * (1 - canopyDim * 0.48) * (1 - borderFade * 0.72);
-  (scene.background as THREE.Color).copy(fog.color);
+  if (cameraUnderwater) {
+    fog.color.copy(_underwaterFogColor);
+    fog.near = 2.0;
+    fog.far = 26.0;
+    (scene.background as THREE.Color).copy(fog.color);
+  } else {
+    fog.color.setHex(pal.fog).lerp(_forestFogTint, canopyDim * 0.42 * (1 - wf.celestial.nightFactor * 0.6));
+    const baseFogNear = (mode === 'terrain' ? (boundedActive ? 520 : CONFIG.FOG_START_M) : 14) / fogScale;
+    const baseFogFar = (mode === 'terrain' ? (boundedActive ? 2900 : CONFIG.FOG_END_M) : 68) / fogScale;
+    fog.near = baseFogNear * (1 - canopyDim * 0.72) * (1 - borderFade * 0.75);
+    fog.far = baseFogFar * (1 - canopyDim * 0.48) * (1 - borderFade * 0.72);
+    (scene.background as THREE.Color).copy(fog.color);
+  }
   hemi.color.setHex(pal.ambientSky);
   hemi.groundColor.setHex(pal.ambientGround);
-  hemi.intensity = pal.ambientIntensity * tuningState.ambientScale * (1 - canopyDim * 0.24);
+  hemi.intensity = pal.ambientIntensity * tuningState.ambientScale * (1 - canopyDim * 0.24) * (cameraUnderwater ? 0.72 : 1.0);
   sun.color.setHex(pal.lightColor);
   sun.intensity = pal.lightIntensity * tuningState.sunScale * (1 - canopyDim * 0.38);
 
@@ -676,8 +818,15 @@ function tick(): void {
       const ll = worldToLatLon(player.x, player.z, origin);
       if (boundedActive) {
         const bs = cellWorld.getStats();
+        const waterTag = cameraUnderwater
+          ? ' · UNDERWATER'
+          : waterMoveState === 'swim'
+            ? ' · SWIM'
+            : waterMoveState === 'wade'
+              ? ' · WADE'
+              : '';
         hud.setStatus(
-          `${ll.lat.toFixed(5)}, ${ll.lon.toFixed(5)} · ${player.y.toFixed(0)}m · ${bs.visibleCells}/${bs.totalCells} cells (L0:${bs.lod0Cells} L1:${bs.lod1Cells} L2:${bs.lod2Cells})${bs.borderFadeFactor > 0.05 ? ' · BORDER' : ''}${controls.flyMode ? ' · FLY' : ''}`,
+          `${ll.lat.toFixed(5)}, ${ll.lon.toFixed(5)} · ${player.y.toFixed(0)}m · ${bs.visibleCells}/${bs.totalCells} cells (L0:${bs.lod0Cells} L1:${bs.lod1Cells} L2:${bs.lod2Cells})${bs.borderFadeFactor > 0.05 ? ' · BORDER' : ''}${waterTag}${controls.flyMode ? ' · FLY' : ''}`,
         );
       } else {
         const cs = chunkManager.stats;
@@ -707,8 +856,9 @@ window.addEventListener('beforeunload', () => {
   window.removeEventListener('keydown', unlockAudio);
   bakeAbort?.abort();
   controls.dispose(); world.dispose(); lightPool.dispose(); chunkManager.dispose();
-  cellWorld.dispose(); preview.dispose();
+  cellWorld.dispose(); preview.dispose(); waterEditor.dispose();
   testScene.dispose(); audio.dispose(); tuning.dispose(); tex.dispose();
   lowRes.dispose(); post.dispose(); hud.dispose(); tileDebug.dispose();
+  underwaterOverlay.remove();
   renderer.dispose();
 });

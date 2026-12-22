@@ -13,7 +13,13 @@ import * as THREE from 'three';
 import type { DayKeyframeConfig } from '../config';
 import type { PsxSharedUniforms } from '../style/psxShaderChunks';
 import { createTerrainMaterial } from '../terrain/terrainShader';
-import { computeWaterCarveDeltaIndexed, type WaterCarveIndex } from '../terrain/waterModel';
+import {
+  computeWaterCarveDeltaIndexed,
+  sampleWaterBedMask,
+  type WaterCarveIndex,
+} from '../terrain/waterModel';
+import { resolveManualWorldWater } from '../waterEditor/manualResolver';
+import type { WaterEditorDocument } from '../waterEditor/types';
 import type { FoliageTextureSet } from '../textures/foliage';
 import { createGroundDetailTextures, type GroundDetailTextureSet } from '../textures/groundDetail';
 import type { WaterTextureSet } from '../textures/water';
@@ -38,6 +44,7 @@ import {
 import {
   makeCellHiResTexture,
   makeForestDensityTexture,
+  makeManualWaterBedTexture,
   makeTileSatTexture,
   makeWaterBedTexture,
 } from './cellTextures';
@@ -63,12 +70,16 @@ interface TileRenderResources {
   material: THREE.MeshLambertMaterial;
 }
 
+const HI_RES_BEACH_TEX_SIZE = 128;
+const MANUAL_WATER_BED_TEX_SIZE = 256;
+
 interface CellRuntime {
   spec: CellSpec;
   mesh: THREE.Mesh | null;
   lod: CellLod | null;
   hiResActive: boolean;
   hiResTex: THREE.DataTexture | null;
+  hiResBeachTex: THREE.DataTexture | null;
   hiResMat: THREE.MeshLambertMaterial | null;
   geoCache: Map<string, THREE.BufferGeometry>;
   sphere: THREE.Sphere;
@@ -102,6 +113,8 @@ export class CellWorldManager {
   private borderVoid: THREE.Group | null = null;
   private carveIndex: WaterCarveIndex | null = null;
   private carveFn: ((wx: number, wz: number, baseH: number) => number) | undefined = undefined;
+  private manualWaterDoc: WaterEditorDocument | null = null;
+  private manualWaterOnly = false;
   private carvingEnabled = true;
   private waterVisible = true;
   private reliefScale = 1;
@@ -153,23 +166,35 @@ export class CellWorldManager {
     this.water.setVisible(false);
   }
 
-  loadWorld(world: WorldData, reliefScale = 1, targetCellSizeM = DEFAULT_CELL_SIZE_M): void {
+  loadWorld(
+    world: WorldData,
+    reliefScale = 1,
+    targetCellSizeM = DEFAULT_CELL_SIZE_M,
+    manualWaterDoc?: WaterEditorDocument | null,
+  ): void {
     this.clearWorld();
     this.world = world;
     this.reliefScale = reliefScale;
+    this.manualWaterOnly = manualWaterDoc !== undefined;
+    this.manualWaterDoc = manualWaterDoc ?? null;
     this.baseElevation = (world.stats.minElevationM + world.stats.maxElevationM) * 0.5 * reliefScale;
     this.grid = sliceWorldIntoCells(world, targetCellSizeM);
 
-    // Resolve all OSM + coastline + smoothed DEM-gated imagery water across the full 5x5 world DEM
-    const resolvedWater = resolveWorldWater(world, reliefScale, {
-      enableAreaCarving: true,
-      enableRiverCarving: true,
-    });
+    const resolvedWater = this.manualWaterOnly
+      ? resolveManualWorldWater(world, this.manualWaterDoc, reliefScale)
+      : resolveWorldWater(world, reliefScale, {
+          enableAreaCarving: true,
+          enableRiverCarving: true,
+        });
     this.carveIndex = resolvedWater.carveIndex;
     this.updateCarveFn();
     for (const tw of resolvedWater.tiles) {
       if (tw.areas.length > 0 || tw.rivers.length > 0) {
-        this.water.setChunkResolved(tw.key, tw.areas, tw.rivers, tw.samplePreCarveH);
+        if (this.manualWaterOnly) {
+          this.water.setManualChunkResolved(tw.key, tw.areas, tw.rivers);
+        } else {
+          this.water.setChunkResolved(tw.key, tw.areas, tw.rivers, tw.samplePreCarveH);
+        }
       }
     }
 
@@ -188,9 +213,22 @@ export class CellWorldManager {
     this.tileRes = world.tiles.map((tile) => {
       const tileTex = makeTileSatTexture(tile);
       const forestTex = makeForestDensityTexture(tile);
-      const waterBedTex = makeWaterBedTexture(tile);
       const tileMinX = wb.minX + tile.gridX * tileSizeM;
       const tileMinZ = wb.minZ + tile.gridY * tileSizeM;
+      const waterBedTex = this.manualWaterOnly
+        ? makeManualWaterBedTexture(
+            sampleWaterBedMask(
+              resolvedWater.carveBodies,
+              tileMinX,
+              tileMinZ,
+              tileSizeM,
+              sampleBaseH,
+              MANUAL_WATER_BED_TEX_SIZE,
+              resolvedWater.carveIndex ?? undefined,
+            ),
+            MANUAL_WATER_BED_TEX_SIZE,
+          )
+        : makeWaterBedTexture(tile);
       const beachBuf = buildBeachTextureData({
         bodies: resolvedWater.carveBodies,
         minX: tileMinX,
@@ -234,6 +272,7 @@ export class CellWorldManager {
       lod: null,
       hiResActive: false,
       hiResTex: null,
+      hiResBeachTex: null,
       hiResMat: null,
       geoCache: new Map(),
       sphere: new THREE.Sphere(
@@ -245,12 +284,7 @@ export class CellWorldManager {
     this.borderVoid = buildBorderVoidGroup(world.worldBounds, 0x0b0d10);
     this.group.add(this.borderVoid);
 
-    const isWaterAt = (wx: number, wz: number): boolean => {
-      if (sampleWorldWaterMask(world, wx, wz)) return true;
-      if (this.sampleBeachAlpha(wx, wz) > 0.22) return true;
-      const preH = sampleWorldHeight(world, wx, wz, reliefScale);
-      return preH !== null && this.water.detector.isOnWaterMesh(wx, wz, preH, 2.0);
-    };
+    const isWaterAt = (wx: number, wz: number): boolean => this.isWaterAtWorld(wx, wz);
 
     this.vegetation.setWorld(
       world,
@@ -260,6 +294,7 @@ export class CellWorldManager {
       this.cfg.segments,
       isWaterAt,
       this.carveFn,
+      this.manualWaterOnly,
     );
     const isSnowyAt = (wx: number, wz: number): boolean => {
       if (wx < wb.minX || wx > wb.maxX || wz < wb.minZ || wz > wb.maxZ) return false;
@@ -304,6 +339,25 @@ export class CellWorldManager {
     const tr = this.tileRes[gy * world.gridSize + gx];
     if (!tr) return 0;
     return sampleBeachBufferAlpha(tr.beachBuf, BEACH_TEX_SIZE, fx - gx, fz - gy);
+  }
+
+  private isWaterAtWorld(wx: number, wz: number): boolean {
+    const world = this.world;
+    if (!world) return false;
+    if (!this.manualWaterOnly && sampleWorldWaterMask(world, wx, wz)) return true;
+    if (this.sampleBeachAlpha(wx, wz) > 0.22) return true;
+    if (this.manualWaterOnly) {
+      // Exact manual polygons/rivers carved into terrain must NEVER grow trees/grass,
+      // even where pre-carve DEM lay high above the flat waterY.
+      return this.water.detector.isOnWaterMesh(wx, wz, undefined, 1.5);
+    }
+    const preH = sampleWorldHeight(world, wx, wz, this.reliefScale);
+    return preH !== null && this.water.detector.isOnWaterMesh(wx, wz, preH, 2.0);
+  }
+
+  getWaterHeightAt(wx: number, wz: number): number | null {
+    if (!this.world || !this.waterVisible) return null;
+    return this.water.detector.getWaterHeightAt(wx, wz);
   }
 
   hasWorld(): boolean {
@@ -352,13 +406,17 @@ export class CellWorldManager {
     }
     if (this.world && this.grid) {
       const world = this.world;
-      const isWaterAt = (wx: number, wz: number): boolean => {
-        if (sampleWorldWaterMask(world, wx, wz)) return true;
-        if (this.sampleBeachAlpha(wx, wz) > 0.22) return true;
-        const preH = sampleWorldHeight(world, wx, wz, this.reliefScale);
-        return preH !== null && this.water.detector.isOnWaterMesh(wx, wz, preH, 2.0);
-      };
-      this.vegetation.setWorld(world, this.grid, this.reliefScale, 1.0, this.cfg.segments, isWaterAt, this.carveFn);
+      const isWaterAt = (wx: number, wz: number): boolean => this.isWaterAtWorld(wx, wz);
+      this.vegetation.setWorld(
+        world,
+        this.grid,
+        this.reliefScale,
+        1.0,
+        this.cfg.segments,
+        isWaterAt,
+        this.carveFn,
+        this.manualWaterOnly,
+      );
       const wb = world.worldBounds;
       const tileSizeM = world.origin.tileSizeM;
       const isSnowyAt = (wx: number, wz: number): boolean => {
@@ -420,7 +478,7 @@ export class CellWorldManager {
   setReliefScale(scale: number): void {
     if (!this.world || Math.abs(scale - this.reliefScale) < 0.01) return;
     const prev = this.world;
-    this.loadWorld(prev, scale);
+    this.loadWorld(prev, scale, DEFAULT_CELL_SIZE_M, this.manualWaterOnly ? this.manualWaterDoc : undefined);
     this.setVisible(this.visible);
   }
 
@@ -545,12 +603,57 @@ export class CellWorldManager {
     return this.stats;
   }
 
+  private cellWaterFlags(spec: CellSpec): { touchesWater: boolean; touchesRiver: boolean } {
+    const idx = this.carveIndex;
+    if (!idx || idx.bodies.length === 0) return { touchesWater: false, touchesRiver: false };
+    const pad = 48;
+    const cMinX = spec.minX - pad;
+    const cMaxX = spec.maxX + pad;
+    const cMinZ = spec.minZ - pad;
+    const cMaxZ = spec.maxZ + pad;
+    let touchesWater = false;
+    let touchesRiver = false;
+    for (let i = 0; i < idx.bodies.length; i++) {
+      const b = idx.bodies[i];
+      if (b.kind === 'river') {
+        const r = b.bankOuterM;
+        const bMinX = Math.min(b.ax, b.bx) - r;
+        const bMaxX = Math.max(b.ax, b.bx) + r;
+        const bMinZ = Math.min(b.az, b.bz) - r;
+        const bMaxZ = Math.max(b.az, b.bz) + r;
+        if (bMaxX >= cMinX && bMinX <= cMaxX && bMaxZ >= cMinZ && bMinZ <= cMaxZ) {
+          touchesWater = true;
+          touchesRiver = true;
+          break;
+        }
+      } else {
+        const r = b.bankFalloffM;
+        if (
+          b.maxX + r >= cMinX &&
+          b.minX - r <= cMaxX &&
+          b.maxZ + r >= cMinZ &&
+          b.minZ - r <= cMaxZ
+        ) {
+          touchesWater = true;
+        }
+      }
+    }
+    return { touchesWater, touchesRiver };
+  }
+
   private ensureCellMesh(rt: CellRuntime, lod: CellLod, wantHiRes: boolean): void {
     const world = this.world!;
     const tile = world.tiles[rt.spec.tileIndex];
     const tRes = this.tileRes[rt.spec.tileIndex];
-    const segs = this.cfg.segments[lod];
-    const geoKey = `${lod}:${wantHiRes ? 1 : 0}`;
+    let segs = this.cfg.segments[lod];
+    const { touchesWater, touchesRiver } = this.cellWaterFlags(rt.spec);
+    if (this.manualWaterOnly && touchesWater) {
+      // Keep water channels and shorelines crisp at every LOD distance (never bridged over)
+      if (lod === 0) segs = Math.max(segs, touchesRiver ? 64 : 48);
+      else if (lod === 1) segs = Math.max(segs, touchesRiver ? 40 : 32);
+      else segs = Math.max(segs, touchesRiver ? 28 : 20);
+    }
+    const geoKey = `${lod}:${segs}:${wantHiRes ? 1 : 0}`;
     let geo = rt.geoCache.get(geoKey);
     if (!geo) {
       geo = buildCellGeometry(world, rt.spec, segs, this.reliefScale, wantHiRes, 18, 280, this.carveFn);
@@ -559,6 +662,44 @@ export class CellWorldManager {
 
     if (wantHiRes && !rt.hiResActive) {
       rt.hiResTex = makeCellHiResTexture(tile, rt.spec);
+      let beachTex = tRes.beachTex;
+      if (touchesWater && this.carveIndex) {
+        const treeLineM = Math.max(350, 3200 - Math.abs(world.center.lat) * 38);
+        const sampleBaseH = (wx: number, wz: number): number =>
+          sampleWorldHeight(world, wx, wz, this.reliefScale) ?? 0;
+        const sampleSlopeDeg = (wx: number, wz: number): number => {
+          const n = sampleWorldNormal(world, wx, wz, this.reliefScale, 4);
+          return (Math.acos(Math.max(-1, Math.min(1, n.ny))) * 180) / Math.PI;
+        };
+        const hiBuf = buildBeachTextureData({
+          bodies: this.carveIndex.bodies,
+          minX: rt.spec.minX,
+          minZ: rt.spec.minZ,
+          sizeM: rt.spec.sizeM,
+          sampleBaseH,
+          sampleSlopeDeg,
+          regionalBiome: tile.biomeMap.regionalBiome,
+          latitude: world.center.lat,
+          treeLineM,
+          texSize: HI_RES_BEACH_TEX_SIZE,
+          carveIndex: this.carveIndex,
+        });
+        const hiBeach = new THREE.DataTexture(
+          hiBuf,
+          HI_RES_BEACH_TEX_SIZE,
+          HI_RES_BEACH_TEX_SIZE,
+          THREE.RGBAFormat,
+        );
+        hiBeach.colorSpace = THREE.SRGBColorSpace;
+        hiBeach.magFilter = THREE.LinearFilter;
+        hiBeach.minFilter = THREE.LinearFilter;
+        hiBeach.flipY = true;
+        hiBeach.wrapS = THREE.ClampToEdgeWrapping;
+        hiBeach.wrapT = THREE.ClampToEdgeWrapping;
+        hiBeach.needsUpdate = true;
+        rt.hiResBeachTex = hiBeach;
+        beachTex = hiBeach;
+      }
       rt.hiResMat = createTerrainMaterial(
         rt.hiResTex,
         this.tex.grimeOverlay,
@@ -568,7 +709,7 @@ export class CellWorldManager {
         this.tex.forestCanopy,
         this.tex.forestFloor,
         tRes.waterBedTex,
-        tRes.beachTex,
+        beachTex,
         this.groundDetail,
       );
       rt.hiResActive = true;
@@ -598,6 +739,10 @@ export class CellWorldManager {
     if (rt.hiResTex) {
       rt.hiResTex.dispose();
       rt.hiResTex = null;
+    }
+    if (rt.hiResBeachTex) {
+      rt.hiResBeachTex.dispose();
+      rt.hiResBeachTex = null;
     }
     rt.hiResActive = false;
   }
