@@ -15,6 +15,7 @@ import type { PsxSharedUniforms } from '../style/psxShaderChunks';
 import { createTerrainMaterial } from '../terrain/terrainShader';
 import {
   computeWaterCarveDeltaIndexed,
+  evalWaterFieldAt,
   sampleWaterBedMask,
   type WaterCarveIndex,
 } from '../terrain/waterModel';
@@ -262,6 +263,7 @@ export class CellWorldManager {
         waterBedTex,
         beachTex,
         this.groundDetail,
+        { useTileUvAttr: true, beachUsesLocalUv: false },
       );
       return { tileTex, forestTex, waterBedTex, beachBuf, beachTex, material };
     });
@@ -347,8 +349,11 @@ export class CellWorldManager {
     if (!this.manualWaterOnly && sampleWorldWaterMask(world, wx, wz)) return true;
     if (this.sampleBeachAlpha(wx, wz) > 0.22) return true;
     if (this.manualWaterOnly) {
-      // Exact manual polygons/rivers carved into terrain must NEVER grow trees/grass,
-      // even where pre-carve DEM lay high above the flat waterY.
+      // Check unified shoreline field directly so even narrow 2 m streams exclude trees & grass
+      if (this.carveIndex) {
+        const f = evalWaterFieldAt(wx, wz, this.carveIndex, 16);
+        if (f && f.signedDistM <= 1.0) return true;
+      }
       return this.water.detector.isOnWaterMesh(wx, wz, undefined, 1.5);
     }
     const preH = sampleWorldHeight(world, wx, wz, this.reliefScale);
@@ -398,6 +403,7 @@ export class CellWorldManager {
     this.carvingEnabled = enabled;
     this.updateCarveFn();
     for (const rt of this.cells) {
+      if (!this.cellWaterFlags(rt.spec).touchesWater) continue;
       for (const g of rt.geoCache.values()) g.dispose();
       rt.geoCache.clear();
       if (rt.mesh && rt.lod !== null) {
@@ -648,10 +654,9 @@ export class CellWorldManager {
     let segs = this.cfg.segments[lod];
     const { touchesWater, touchesRiver } = this.cellWaterFlags(rt.spec);
     if (this.manualWaterOnly && touchesWater) {
-      // Keep water channels and shorelines crisp at every LOD distance (never bridged over)
-      if (lod === 0) segs = Math.max(segs, touchesRiver ? 64 : 48);
-      else if (lod === 1) segs = Math.max(segs, touchesRiver ? 40 : 32);
-      else segs = Math.max(segs, touchesRiver ? 28 : 20);
+      // Keep matching fine resolution across LODs on water-touching cells only (preserves FPS on dry cells)
+      const waterSegs = touchesRiver ? 64 : 48;
+      segs = Math.max(segs, waterSegs);
     }
     const geoKey = `${lod}:${segs}:${wantHiRes ? 1 : 0}`;
     let geo = rt.geoCache.get(geoKey);
@@ -711,6 +716,7 @@ export class CellWorldManager {
         tRes.waterBedTex,
         beachTex,
         this.groundDetail,
+        { useTileUvAttr: true, beachUsesLocalUv: Boolean(rt.hiResBeachTex) },
       );
       rt.hiResActive = true;
     } else if (!wantHiRes && rt.hiResActive) {

@@ -41,6 +41,7 @@ export function buildCellGeometry(
   const positions = new Float32Array(totalVerts * 3);
   const normals = new Float32Array(totalVerts * 3);
   const uvs = new Float32Array(totalVerts * 2);
+  const uvTiles = new Float32Array(totalVerts * 2);
   const colors = new Float32Array(totalVerts * 3);
 
   const du = cell.u1 - cell.u0;
@@ -51,14 +52,15 @@ export function buildCellGeometry(
     const wz = cell.minZ + tz * cell.sizeM;
     const lz = wz - cell.centerZ;
     // Note: Canvas/DataTexture flipY=true expects v=1 at north (minZ) and v=0 at south (maxZ)
-    const vRaw = useLocalUv ? tz : cell.v0 + dv * tz;
-    const vTex = 1 - vRaw;
+    const vTile = 1 - (cell.v0 + dv * tz);
+    const vTex = useLocalUv ? 1 - tz : vTile;
 
     for (let ix = 0; ix <= seg; ix++) {
       const tx = ix / seg;
       const wx = cell.minX + tx * cell.sizeM;
       const lx = wx - cell.centerX;
-      const uTex = useLocalUv ? tx : cell.u0 + du * tx;
+      const uTile = cell.u0 + du * tx;
+      const uTex = useLocalUv ? tx : uTile;
 
       const h = sampleWorldHeight(world, wx, wz, reliefScale, carveFn) ?? 0;
       const n = sampleWorldNormal(world, wx, wz, reliefScale, 8, carveFn);
@@ -73,6 +75,8 @@ export function buildCellGeometry(
       normals[vi * 3 + 2] = n.nz;
       uvs[vi * 2] = uTex;
       uvs[vi * 2 + 1] = vTex;
+      uvTiles[vi * 2] = uTile;
+      uvTiles[vi * 2 + 1] = vTile;
       colors[vi * 3] = cr;
       colors[vi * 3 + 1] = cg;
       colors[vi * 3 + 2] = cb;
@@ -119,6 +123,8 @@ export function buildCellGeometry(
       normals[si * 3 + 2] = normals[ti * 3 + 2];
       uvs[si * 2] = uvs[ti * 2];
       uvs[si * 2 + 1] = uvs[ti * 2 + 1];
+      uvTiles[si * 2] = uvTiles[ti * 2];
+      uvTiles[si * 2 + 1] = uvTiles[ti * 2 + 1];
       const dark = dropM > skirtDepthM ? 0.25 : 0.72;
       colors[si * 3] = colors[ti * 3] * dark;
       colors[si * 3 + 1] = colors[ti * 3 + 1] * dark;
@@ -156,6 +162,7 @@ export function buildCellGeometry(
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute('uvTile', new THREE.BufferAttribute(uvTiles, 2));
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geo.setIndex(new THREE.BufferAttribute(indices, 1));
   geo.computeBoundingSphere();

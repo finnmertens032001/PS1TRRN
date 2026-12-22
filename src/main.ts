@@ -390,9 +390,12 @@ function enterBoundedWorld(bakedWorld: WorldData, spawn: PickedSpawn): void {
   preview.hide();
   player.x = spawn.wx;
   player.z = spawn.wz;
-  player.y = (cellWorld.heightAt(spawn.wx, spawn.wz) ?? spawn.wy) + CONFIG.PLAYER_EYE_HEIGHT_M;
+  const spawnGround = cellWorld.heightAt(spawn.wx, spawn.wz) ?? spawn.wy;
+  const spawnWater = cellWorld.getWaterHeightAt(spawn.wx, spawn.wz);
+  const spawnInDeepWater = spawnWater !== null && spawnWater - spawnGround > 1.25;
+  player.y = spawnInDeepWater ? spawnWater + 0.42 : spawnGround + CONFIG.PLAYER_EYE_HEIGHT_M;
   player.vy = 0;
-  player.grounded = true;
+  player.grounded = !spawnInDeepWater;
   player.waitingForTerrain = false;
   controls.pitch = -0.05;
   controls.yaw = 0.4;
@@ -605,10 +608,16 @@ function tick(): void {
         const nz = player.z + mz * swimSpeed * dt;
         const nextGround = cellWorld.heightAt(nx, nz);
         const nextWater = cellWorld.getWaterHeightAt(nx, nz);
-        // Allow swimming out onto a gentle shore bank without blocking the player
-        if (nextGround === null || nextGround <= player.y - 0.35 || nextWater !== null) {
+        // Allow swimming smoothly out onto any beach/bank (even when rising up from deep water near the edge)
+        const nearSurfaceExit =
+          nextWater === null && nextGround !== null && player.y >= waterYHere - 0.9 && nextGround <= waterYHere + 1.4;
+        if (nextGround === null || nextGround <= player.y - 0.35 || nextWater !== null || nearSurfaceExit) {
           player.x = nx;
           player.z = nz;
+          if (nearSurfaceExit && nextGround !== null) {
+            player.y = Math.max(player.y, nextGround + CONFIG.PLAYER_EYE_HEIGHT_M * 0.85);
+            player.vy = 0;
+          }
         }
 
         const curGround = cellWorld.heightAt(player.x, player.z) ?? groundHere;

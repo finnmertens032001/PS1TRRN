@@ -683,9 +683,10 @@ describe('waterEditor Phase 2', () => {
     const sea = resolved.tiles.flatMap((t) => t.areas).find((a) => a.kind === 'sea')!;
     const lake = resolved.tiles.flatMap((t) => t.areas).find((a) => a.kind === 'lake')!;
 
-    // Inland sea bank (x = -492, 8m inland from sea edge x = -500) raised ABOVE sea level 0m!
+    // Inland sea ground far below sea level (-4 m) is raised AT MOST 0.5 m (never builds a dike!)
     const inlandBankH = sampleWorldHeight(world, -492, 0, 1, carveFn)!;
-    expect(inlandBankH).toBeGreaterThan(0.5);
+    expect(inlandBankH).toBeLessThanOrEqual(-4 + 0.501);
+    expect(inlandBankH).toBeGreaterThanOrEqual(-4);
     // World-border sea edge (x = -1198) stays OPEN (no artificial dike wall above 0m!)
     const borderSeaH = sampleWorldHeight(world, -1198, 0, 1, carveFn)!;
     expect(borderSeaH).toBeLessThan(0);

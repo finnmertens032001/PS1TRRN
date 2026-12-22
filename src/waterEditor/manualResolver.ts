@@ -20,6 +20,8 @@ import {
   createWaterCarveIndex,
   evalAreaSurfaceY,
   isotonicNonIncreasing,
+  MANUAL_DEEP_CUT_WARN_M,
+  MANUAL_MAX_RAISE_M,
   medianFilter5,
   pointInRingXZ,
   signedAreaXZ,
@@ -30,7 +32,7 @@ import {
   type XZPt,
 } from '../terrain/waterModel';
 import type { WorldBoundsM, WorldData } from '../worldBake/types';
-import type { ResolvedWorldWater, TileResolvedWater } from '../worldCells/cellWater';
+import type { ResolvedWorldWater, TileResolvedWater, WaterWarning } from '../worldCells/cellWater';
 import { sampleWorldHeight } from '../worldCells/cellSlicer';
 import {
   isLineShape,
@@ -155,36 +157,72 @@ function tileIndexForPoint(world: WorldData, wx: number, wz: number): number {
 }
 
 /**
- * Samples the shoreline DEM perimeter densely and picks a flat level from the
- * lowest parts of the shoreline (15th percentile minus a tiny recess so water
- * sits cleanly inside its carved basin without floating).
+ * Samples elevation stats (min, median, max) across a polygon's full shoreline perimeter
+ * AND interior grid (excluding holes/islands).
  */
-export function computeLowShoreLakeLevel(
+export function sampleAreaElevationStats(
   outer: ReadonlyArray<XZPt>,
+  inners: ReadonlyArray<ReadonlyArray<XZPt>>,
   sampleH: (wx: number, wz: number) => number | null,
-  percentile = 0.15,
-  recessM = 0.15,
-): number {
+): { min: number; median: number; max: number; samples: number[] } | null {
   const ring = stripClosingDup(outer);
-  if (ring.length === 0) return 0;
+  if (ring.length === 0) return null;
 
   const samples: number[] = [];
-  const stepM = 28;
+  const stepM = 24;
   for (let i = 0; i < ring.length; i++) {
     const a = ring[i];
     const b = ring[(i + 1) % ring.length];
     const len = Math.hypot(b.x - a.x, b.z - a.z);
-    const nSub = Math.max(1, Math.min(24, Math.ceil(len / stepM)));
+    const nSub = Math.max(1, Math.min(28, Math.ceil(len / stepM)));
     for (let s = 0; s < nSub; s++) {
       const t = s / nSub;
       const h = sampleH(a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t);
       if (h !== null && Number.isFinite(h)) samples.push(h);
     }
   }
-  if (samples.length === 0) return 0;
+
+  // Also sample interior across the full polygon width
+  const bb = bboxOfRing(ring);
+  const w = Math.max(1, bb.maxX - bb.minX);
+  const d = Math.max(1, bb.maxZ - bb.minZ);
+  const gridN = clamp(Math.ceil(Math.max(w, d) / 60), 5, 16);
+  for (let iz = 1; iz < gridN; iz++) {
+    const wz = bb.minZ + (iz / gridN) * d;
+    for (let ix = 1; ix < gridN; ix++) {
+      const wx = bb.minX + (ix / gridN) * w;
+      if (!pointInRingXZ(wx, wz, ring)) continue;
+      if (inners.some((h) => pointInRingXZ(wx, wz, h))) continue;
+      const h = sampleH(wx, wz);
+      if (h !== null && Number.isFinite(h)) samples.push(h);
+    }
+  }
+
+  if (samples.length === 0) return null;
   samples.sort((a, b) => a - b);
-  const idx = clamp(Math.floor((samples.length - 1) * percentile), 0, samples.length - 1);
-  return samples[idx] - recessM;
+  return {
+    min: samples[0],
+    median: samples[Math.floor((samples.length - 1) * 0.5)],
+    max: samples[samples.length - 1],
+    samples,
+  };
+}
+
+/**
+ * Picks a flat water level from the LOWEST ground across the full shoreline and interior width,
+ * recessed by `recessM` (default 0.5 m) so water always sits IN the landscape, never on a ridge.
+ */
+export function computeLowShoreLakeLevel(
+  outer: ReadonlyArray<XZPt>,
+  sampleH: (wx: number, wz: number) => number | null,
+  percentile = 0,
+  recessM = 0.5,
+  inners: ReadonlyArray<ReadonlyArray<XZPt>> = [],
+): number {
+  const stats = sampleAreaElevationStats(outer, inners, sampleH);
+  if (!stats) return 0;
+  const idx = clamp(Math.floor((stats.samples.length - 1) * clamp(percentile, 0, 1)), 0, stats.samples.length - 1);
+  return stats.samples[idx] - recessM;
 }
 
 /**
@@ -329,21 +367,21 @@ export function computeWideRiverSlopeProfile(
       const h = sampleH(wx, wz);
       if (h !== null && Number.isFinite(h)) vals.push(h);
     }
-    if (vals.length === 0) {
-      // Fallback: sample vertices near station s
-      for (const p of outer) {
-        const ps = (p.x - originX) * dirX + (p.z - originZ) * dirZ;
-        if (Math.abs(ps - s) <= Math.max(35, span / stations)) {
-          const h = sampleH(p.x, p.z);
-          if (h !== null && Number.isFinite(h)) vals.push(h);
-        }
+    // Include perimeter vertices near station s so shoreline lows are always honored
+    for (const p of outer) {
+      const ps = (p.x - originX) * dirX + (p.z - originZ) * dirZ;
+      if (Math.abs(ps - s) <= Math.max(25, (span / stations) * 0.65)) {
+        const h = sampleH(p.x, p.z);
+        if (h !== null && Number.isFinite(h)) vals.push(h);
       }
     }
     if (vals.length > 0) {
-      vals.sort((a, b) => a - b);
-      // Lowest 20th percentile follows the valley floor instead of steep banks
-      const idx = clamp(Math.floor((vals.length - 1) * 0.2), 0, vals.length - 1);
-      raw[i] = vals[idx] - 0.05;
+      let minH = vals[0];
+      for (let k = 1; k < vals.length; k++) {
+        if (vals[k] < minH) minH = vals[k];
+      }
+      // Lowest ground across full width and shoreline, minus 0.5 m (never sits on a ridge)
+      raw[i] = minH - 0.5;
     }
   }
 
@@ -369,11 +407,13 @@ export function computeWideRiverSlopeProfile(
     for (let k = lastValid + 1; k < stations; k++) filled[k] = filled[lastValid];
   }
 
-  const med = stations >= 5 ? medianFilter5(filled) : filled.slice();
+  // Downward-safe smoothing: median never lifts a station above its local low ground
+  const med = stations >= 5 ? medianFilter5(filled).map((m, i) => Math.min(m, filled[i])) : filled.slice();
   const ys = isotonicNonIncreasing(med);
-  // Hard non-increasing guarantee downstream
-  for (let i = 1; i < ys.length; i++) {
-    if (ys[i] > ys[i - 1]) ys[i] = ys[i - 1];
+  // Strictly clamp every station <= its lowest sampled ground and non-increasing downstream
+  for (let i = 0; i < ys.length; i++) {
+    if (ys[i] > filled[i]) ys[i] = filled[i];
+    if (i > 0 && ys[i] > ys[i - 1]) ys[i] = ys[i - 1];
   }
 
   return { originX, originZ, dirX, dirZ, sMin, sMax, ys };
@@ -384,13 +424,14 @@ function measureMaxExcessAboveSurface(
   outer: ReadonlyArray<XZPt>,
   surfaceYAt: (wx: number, wz: number) => number,
   sampleH: (wx: number, wz: number) => number | null,
+  inners: ReadonlyArray<ReadonlyArray<XZPt>> = [],
 ): number {
   let maxExcess = 0;
   for (let i = 0; i < outer.length; i++) {
     const a = outer[i];
     const b = outer[(i + 1) % outer.length];
     const len = Math.hypot(b.x - a.x, b.z - a.z);
-    const nSub = Math.max(1, Math.min(10, Math.ceil(len / 45)));
+    const nSub = Math.max(1, Math.min(12, Math.ceil(len / 40)));
     for (let s = 0; s < nSub; s++) {
       const t = s / nSub;
       const wx = a.x + (b.x - a.x) * t;
@@ -401,7 +442,93 @@ function measureMaxExcessAboveSurface(
       if (ex > maxExcess) maxExcess = ex;
     }
   }
+  const bb = bboxOfRing(outer);
+  const w = Math.max(1, bb.maxX - bb.minX);
+  const d = Math.max(1, bb.maxZ - bb.minZ);
+  const gridN = 8;
+  for (let iz = 1; iz < gridN; iz++) {
+    const wz = bb.minZ + (iz / gridN) * d;
+    for (let ix = 1; ix < gridN; ix++) {
+      const wx = bb.minX + (ix / gridN) * w;
+      if (!pointInRingXZ(wx, wz, outer)) continue;
+      if (inners.some((h) => pointInRingXZ(wx, wz, h))) continue;
+      const h = sampleH(wx, wz);
+      if (h === null || !Number.isFinite(h)) continue;
+      const ex = h - surfaceYAt(wx, wz);
+      if (ex > maxExcess) maxExcess = ex;
+    }
+  }
   return maxExcess;
+}
+
+/** Detects non-adjacent segment intersections inside a polygon ring or open polyline. */
+export function detectSelfIntersections(ptsRaw: ReadonlyArray<XZPt>, closed: boolean): boolean {
+  const pts = closed ? stripClosingDup(ptsRaw, 0.25) : ptsRaw;
+  const n = pts.length;
+  const segCount = closed ? n : n - 1;
+  if (segCount < 4) return false;
+  for (let i = 0; i < segCount; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    for (let j = i + 2; j < segCount; j++) {
+      if (closed && i === 0 && j === segCount - 1) continue;
+      const c = pts[j];
+      const d = pts[(j + 1) % n];
+      const t = segmentIntersectionT(a.x, a.z, b.x, b.z, c.x, c.z, d.x, d.z);
+      if (t !== null && t > 1e-4 && t < 1 - 1e-4) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Relaxes sharp bends in a river polyline where local turning radius is smaller than `widthM`,
+ * preserving endpoints so sweeping curves never fold or pinch ribbon edges.
+ */
+export function relaxTightRiverBends(
+  ptsRaw: ReadonlyArray<XZPt>,
+  widthM: number,
+  maxIters = 12,
+): XZPt[] {
+  const pts = ptsRaw.map((p) => ({ x: p.x, z: p.z }));
+  const n = pts.length;
+  if (n < 3 || widthM <= 0) return pts;
+  const minRadius = Math.max(2, widthM * 1.15);
+
+  for (let iter = 0; iter < maxIters; iter++) {
+    let relaxed = false;
+    const next = pts.map((p) => ({ x: p.x, z: p.z }));
+    for (let i = 1; i < n - 1; i++) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      const c = pts[i + 1];
+      const abx = b.x - a.x;
+      const abz = b.z - a.z;
+      const bcx = c.x - b.x;
+      const bcz = c.z - b.z;
+      const len1 = Math.hypot(abx, abz);
+      const len2 = Math.hypot(bcx, bcz);
+      if (len1 < 1e-3 || len2 < 1e-3) continue;
+      const dot = clamp((abx * bcx + abz * bcz) / (len1 * len2), -1, 1);
+      const turn = Math.acos(dot);
+      if (turn < 0.05) continue;
+      const radius = (0.5 * (len1 + len2)) / turn;
+      if (radius < minRadius) {
+        const strength = clamp((1 - radius / minRadius) * 0.55 + 0.15, 0.15, 0.55);
+        const midX = (a.x + c.x) * 0.5;
+        const midZ = (a.z + c.z) * 0.5;
+        next[i].x = b.x + (midX - b.x) * strength;
+        next[i].z = b.z + (midZ - b.z) * strength;
+        relaxed = true;
+      }
+    }
+    for (let i = 1; i < n - 1; i++) {
+      pts[i].x = next[i].x;
+      pts[i].z = next[i].z;
+    }
+    if (!relaxed) break;
+  }
+  return pts;
 }
 
 /** Evaluates one centripetal Catmull-Rom point (alpha = 0.5) on span [p1, p2]. */
@@ -768,66 +895,66 @@ function findAreaNearPoint(
 
 /**
  * Strictly non-increasing river elevation profile from pts[0] (upstream) to pts[n-1] (downstream).
- * Never rises downstream. Anchors start/end heights to connected lake/sea waterY when present.
+ * Samples the FULL river width at every station and picks the LOWEST ground minus 0.5 m.
+ * NEVER rises downstream and NEVER lifts a river to meet a higher lake/river.
  */
 export function computeManualRiverProfile(
   pts: ReadonlyArray<XZPt>,
   sampleH: (wx: number, wz: number) => number | null,
   startAnchorY?: number,
   endAnchorY?: number,
+  halfWidthM = 0,
 ): number[] {
   const n = pts.length;
   if (n === 0) return [];
-  const raw = pts.map((p) => {
-    const h = sampleH(p.x, p.z);
-    return h !== null && Number.isFinite(h) ? h : 0;
-  });
-  const baseValley = n >= 3 ? medianFilter5(raw).map((h) => h - 0.08) : raw.map((h) => h - 0.08);
-  const naturalYs = isotonicNonIncreasing(baseValley);
-  const med = baseValley.slice();
-
-  // Only honor anchors that sit near or below the valley floor so a higher lake
-  // can never push a river far into the air above its valley.
-  const MAX_VALLEY_LIFT_M = 2.0;
-  let effectiveStart: number | undefined;
-  if (startAnchorY !== undefined && Number.isFinite(startAnchorY)) {
-    effectiveStart = Math.min(startAnchorY, raw[0] + MAX_VALLEY_LIFT_M);
-    med[0] = effectiveStart;
-  }
-
-  let effectiveEnd: number | undefined;
-  if (endAnchorY !== undefined && Number.isFinite(endAnchorY)) {
-    if (endAnchorY <= naturalYs[n - 1] + 2.5) {
-      effectiveEnd = endAnchorY;
-      med[n - 1] = effectiveEnd;
-    } else {
-      // Lake sits far higher than the river valley floor: cap near valley floor instead of floating
-      effectiveEnd = Math.min(endAnchorY, raw[n - 1] + MAX_VALLEY_LIFT_M);
-      med[n - 1] = effectiveEnd;
+  const raw = pts.map((p, i) => {
+    const vals: number[] = [];
+    const hCenter = sampleH(p.x, p.z);
+    if (hCenter !== null && Number.isFinite(hCenter)) vals.push(hCenter);
+    if (halfWidthM > 0.5 && n >= 2) {
+      const prev = pts[Math.max(0, i - 1)];
+      const next = pts[Math.min(n - 1, i + 1)];
+      const dx = next.x - prev.x;
+      const dz = next.z - prev.z;
+      const len = Math.max(1e-4, Math.hypot(dx, dz));
+      const nx = -dz / len;
+      const nz = dx / len;
+      for (const frac of [-1, -0.5, 0.5, 1]) {
+        const h = sampleH(p.x + nx * halfWidthM * frac, p.z + nz * halfWidthM * frac);
+        if (h !== null && Number.isFinite(h)) vals.push(h);
+      }
     }
+    if (vals.length === 0) return 0;
+    let minH = vals[0];
+    for (let k = 1; k < vals.length; k++) {
+      if (vals[k] < minH) minH = vals[k];
+    }
+    return minH;
+  });
+
+  // Always recess 0.5 m below lowest ground across full width (never lift above valley floor)
+  const recessed = raw.map((h) => h - 0.5);
+  const lowSmooth =
+    n >= 3 ? medianFilter5(recessed).map((m, i) => Math.min(m, recessed[i])) : recessed.slice();
+
+  // Only allow anchors that LOWER the river — NEVER lift a river to meet a higher lake/river!
+  if (startAnchorY !== undefined && Number.isFinite(startAnchorY) && startAnchorY < lowSmooth[0]) {
+    lowSmooth[0] = startAnchorY;
+  }
+  if (endAnchorY !== undefined && Number.isFinite(endAnchorY) && endAnchorY < lowSmooth[n - 1]) {
+    lowSmooth[n - 1] = endAnchorY;
   }
 
   // Fit monotonically non-increasing via isotonic regression
-  const ys = isotonicNonIncreasing(med);
+  const ys = isotonicNonIncreasing(lowSmooth);
 
-  // Clamp every station so the river surface is NEVER pushed far above the valley floor
+  // Strict downward-only guarantee: <= recessed low ground AND non-increasing downstream
   for (let i = 0; i < n; i++) {
-    const capY = raw[i] + MAX_VALLEY_LIFT_M;
-    if (ys[i] > capY) ys[i] = capY;
+    if (ys[i] > recessed[i]) ys[i] = recessed[i];
+    if (i > 0 && ys[i] > ys[i - 1]) ys[i] = ys[i - 1];
   }
-
-  if (effectiveStart !== undefined) {
-    ys[0] = Math.min(effectiveStart, raw[0] + MAX_VALLEY_LIFT_M);
-  }
-  // Strict monotonic non-increasing downstream pass
-  for (let i = 1; i < n; i++) {
-    if (ys[i] > ys[i - 1]) ys[i] = ys[i - 1];
-  }
-  // Match mouth exactly when the target water body is at or below the valley floor
-  if (effectiveEnd !== undefined && effectiveEnd <= ys[n - 1] + 0.01) {
-    ys[n - 1] = effectiveEnd;
-  } else if (effectiveEnd !== undefined && endAnchorY !== undefined && endAnchorY <= naturalYs[n - 1] + 2.5) {
-    ys[n - 1] = Math.min(effectiveEnd, ys[n - 1]);
+  if (endAnchorY !== undefined && Number.isFinite(endAnchorY) && endAnchorY < ys[n - 1]) {
+    ys[n - 1] = endAnchorY;
   }
   return ys;
 }
@@ -848,6 +975,38 @@ function normalizePolygonRings(outerRaw: XZPt[], holesRaw: XZPt[][]): { outer: X
     inners.push(h);
   }
   return { outer, inners };
+}
+
+function areasOverlap(a: ResolvedWaterArea, b: ResolvedWaterArea): boolean {
+  const ba = bboxOfRing(a.outer);
+  const bb = bboxOfRing(b.outer);
+  if (ba.maxX < bb.minX || ba.minX > bb.maxX || ba.maxZ < bb.minZ || ba.minZ > bb.maxZ) return false;
+  if (a.outer.some((p) => pointInsideArea(p.x, p.z, b))) return true;
+  if (b.outer.some((p) => pointInsideArea(p.x, p.z, a))) return true;
+  for (let i = 0; i < a.outer.length; i++) {
+    const p1 = a.outer[i];
+    const p2 = a.outer[(i + 1) % a.outer.length];
+    if (firstRingIntersectionT(p1, p2, b) !== null) return true;
+  }
+  return false;
+}
+
+function lowerAreaDownTo(area: ResolvedWaterArea, targetY: number): void {
+  if (area.kind === 'sea') return; // Sea level stays at 0.0
+  if (area.slopeProfile) {
+    const sp = area.slopeProfile;
+    let changed = false;
+    for (let i = 0; i < sp.ys.length; i++) {
+      if (sp.ys[i] > targetY) {
+        sp.ys[i] = targetY;
+        changed = true;
+      }
+      if (i > 0 && sp.ys[i] > sp.ys[i - 1]) sp.ys[i] = sp.ys[i - 1];
+    }
+    if (changed) area.waterY = sp.ys[Math.floor(sp.ys.length * 0.5)];
+  } else if (area.waterY > targetY) {
+    area.waterY = targetY;
+  }
 }
 
 /**
@@ -880,19 +1039,48 @@ export function resolveManualWorldWater(
       totalCarveBodies: 0,
       rejectedImagery: 0,
       rejectedRoadOverlap: 0,
+      warnings: [],
     };
   }
 
+  const warnings: WaterWarning[] = [];
+
+  interface PendingArea {
+    shapeId: string;
+    manualKind: ManualPolygonWaterKind;
+    isSea: boolean;
+    area: ResolvedWaterArea;
+    tileIdx: number;
+    maxDepth: number;
+  }
+  interface PendingRiver {
+    shapeId: string;
+    manualKind: string;
+    river: ResolvedWaterRiver;
+    startArea: ResolvedWaterArea | null;
+    endArea: ResolvedWaterArea | null;
+    tileIdx: number;
+    widthM: number;
+  }
+
+  const pendingAreas: PendingArea[] = [];
   const allAreas: ResolvedWaterArea[] = [];
+  const pendingRivers: PendingRiver[] = [];
   const allCarveBodies: WaterCarveBody[] = [];
-  let totalAreas = 0;
-  let totalRivers = 0;
 
   // 1. Resolve manual area polygons first so rivers can snap/trim cleanly to them
   for (const shape of doc.shapes) {
     if (!isPolygonShape(shape)) continue;
     let outerXZ = shape.outer.map((p) => latLonToWorld(p.lat, p.lon, world.origin));
     const holesXZ = shape.holes.map((h) => h.map((p) => latLonToWorld(p.lat, p.lon, world.origin)));
+
+    if (detectSelfIntersections(outerXZ, true)) {
+      warnings.push({
+        shapeId: shape.id,
+        code: 'self_intersection',
+        message: `${shape.kind} outline crosses itself; drag crossing points apart for cleanest mesh.`,
+      });
+    }
 
     const isSea = isSeaLikeManualKind(shape.kind);
     if (isSea) {
@@ -919,6 +1107,17 @@ export function resolveManualWorldWater(
     if (outer.length < 3) continue;
 
     const waterKind = manualKindToWaterKind(shape.kind);
+    const elevStats = sampleAreaElevationStats(outer, inners, sampleHNull);
+
+    if (isSea && elevStats && (elevStats.min > 6.0 || elevStats.median > 10.0)) {
+      warnings.push({
+        shapeId: shape.id,
+        code: 'high_inland_sea',
+        minElevM: elevStats.min,
+        message: `${shape.kind} sits on high inland ground (min ${Math.round(elevStats.min)} m). Consider changing it to lake or pond.`,
+      });
+    }
+
     const slopeProfile =
       shape.kind === 'wide_river'
         ? computeWideRiverSlopeProfile(outer, inners, sampleHNull, Boolean(shape.reverseFlow))
@@ -927,7 +1126,7 @@ export function resolveManualWorldWater(
       ? 0.0
       : slopeProfile
         ? slopeProfile.ys[Math.floor(slopeProfile.ys.length * 0.5)]
-        : computeLowShoreLakeLevel(outer, sampleHNull, 0.15, 0.15);
+        : computeLowShoreLakeLevel(outer, sampleHNull, 0, 0.5, inners);
 
     const area: ResolvedWaterArea = {
       id: stableNumericId(shape.id),
@@ -937,50 +1136,47 @@ export function resolveManualWorldWater(
       outer,
       inners,
     };
-    allAreas.push(area);
 
     const c = ringCentroid(outer);
     const ti = tileIndexForPoint(world, c.x, c.z);
-    tiles[ti].areas.push(area);
-    totalAreas++;
-
-    // Build uncapped manual bed carving body with gentle banks widened for tall slopes
     const bb = bboxOfRing(outer);
     const span = Math.hypot(bb.maxX - bb.minX, bb.maxZ - bb.minZ);
     const maxDepth =
       shape.kind === 'pond'
         ? 2.8
-        : shape.kind === 'sea' || shape.kind === 'ocean'
+        : isSea
           ? 10.0
           : shape.kind === 'wide_river'
             ? Math.max(3.6, Math.min(6.0, 3.0 + span * 0.008))
             : Math.max(4.5, Math.min(8.0, 3.8 + span * 0.012));
-    const maxExcess = measureMaxExcessAboveSurface(
-      outer,
-      (wx, wz) => evalAreaSurfaceY(area, wx, wz),
-      sampleHNull,
-    );
-    let maxDeficit = 0;
-    for (let i = 0; i < outer.length; i++) {
-      const p = outer[i];
-      const h = sampleHNull(p.x, p.z);
-      if (h !== null && Number.isFinite(h)) {
-        const def = evalAreaSurfaceY(area, p.x, p.z) + (isSea ? 0.75 : 0.55) - h;
-        if (def > maxDeficit) maxDeficit = def;
-      }
-    }
-    const body = buildAreaCarveBody(area, { maxCutM: 1e6 });
-    body.maxDepthM = maxDepth;
-    body.maxCutM = 1e6;
-    body.uncapped = true;
-    body.allowRaise = true;
-    if (isSea) body.openWorldBounds = world.worldBounds;
-    body.slopeProfile = slopeProfile;
-    body.bankFalloffM = clamp(Math.max(48, maxExcess / 0.18, maxDeficit / 0.12), 48, 280);
-    allCarveBodies.push(body);
+
+    allAreas.push(area);
+    pendingAreas.push({ shapeId: shape.id, manualKind: shape.kind, isSea, area, tileIdx: ti, maxDepth });
   }
 
-  // 2. Resolve manual rivers, canals & streams (monotonically falling, honoring reverseFlow)
+  // 2. Downward-only propagation between overlapping area shapes (never raise a lower lake!)
+  for (let pass = 0; pass < Math.min(4, pendingAreas.length); pass++) {
+    let loweredAny = false;
+    for (let i = 0; i < pendingAreas.length; i++) {
+      for (let j = i + 1; j < pendingAreas.length; j++) {
+        const A = pendingAreas[i].area;
+        const B = pendingAreas[j].area;
+        if (!areasOverlap(A, B)) continue;
+        const minY = Math.min(A.waterY, B.waterY);
+        if (A.kind !== 'sea' && A.waterY > minY + 1e-4) {
+          lowerAreaDownTo(A, minY);
+          loweredAny = true;
+        }
+        if (B.kind !== 'sea' && B.waterY > minY + 1e-4) {
+          lowerAreaDownTo(B, minY);
+          loweredAny = true;
+        }
+      }
+    }
+    if (!loweredAny) break;
+  }
+
+  // 3. Resolve manual rivers, canals & streams (relaxed bends, trimmed at lakes/seas, downward-only!)
   for (const shape of doc.shapes) {
     if (!isLineShape(shape)) continue;
     let rawPts = shape.points.map((p) => latLonToWorld(p.lat, p.lon, world.origin));
@@ -988,9 +1184,19 @@ export function resolveManualWorldWater(
     rawPts = removeConsecutiveDuplicates(rawPts, 0.5);
     if (rawPts.length < 2) continue;
 
-    // Smooth river centerline with centripetal Catmull-Rom (5 m spacing) BEFORE trimming
-    // so carving, water mesh, and beaches all share the exact same smooth curve.
-    const smoothed = smoothOpenCatmullRom(rawPts, 5, 520);
+    if (detectSelfIntersections(rawPts, false)) {
+      warnings.push({
+        shapeId: shape.id,
+        code: 'self_intersection',
+        message: `${shape.kind} line crosses itself; pull crossing points apart to avoid overlap.`,
+      });
+    }
+
+    const widthM = Math.max(1.5, shape.widthM);
+    const halfWidthM = widthM * 0.5;
+    // Relax tight bends where turning radius < river width before Catmull-Rom smoothing
+    const relaxedPts = relaxTightRiverBends(rawPts, widthM, 12);
+    const smoothed = smoothOpenCatmullRom(relaxedPts, 5, 520);
     const trimmed = trimRiverAgainstAreas(smoothed, allAreas);
     if (trimmed.pts.length < 2) continue;
 
@@ -1005,10 +1211,9 @@ export function resolveManualWorldWater(
           resampled[resampled.length - 1].z,
         )
       : undefined;
-    const ys = computeManualRiverProfile(resampled, sampleHNull, startAnchorY, endAnchorY);
 
-    const widthM = Math.max(2, shape.widthM);
-    const halfWidthM = widthM * 0.5;
+    // Never lift river to meet a higher area! Lower the higher body below.
+    const ys = computeManualRiverProfile(resampled, sampleHNull, startAnchorY, endAnchorY, halfWidthM);
     const depthM = Math.max(2.1, computeChannelDepthM(widthM));
 
     const river: ResolvedWaterRiver = {
@@ -1019,32 +1224,152 @@ export function resolveManualWorldWater(
       halfWidthM,
       depthM,
     };
-
     const mid = resampled[Math.floor(resampled.length / 2)];
     const ti = tileIndexForPoint(world, mid.x, mid.z);
-    tiles[ti].rivers.push(river);
-    totalRivers++;
+    pendingRivers.push({
+      shapeId: shape.id,
+      manualKind: shape.kind,
+      river,
+      startArea: trimmed.startArea,
+      endArea: trimmed.endArea,
+      tileIdx: ti,
+      widthM,
+    });
+  }
 
-    // Sample excess/deficit DEM height along river line so both cut and raised banks widen gently
-    let maxRiverExcess = 0;
-    let maxRiverDeficit = 0;
-    for (let i = 0; i < resampled.length; i++) {
-      const p = resampled[i];
-      const h = sampleHNull(p.x, p.z);
-      if (h !== null && Number.isFinite(h)) {
-        const ex = h - ys[i];
-        if (ex > maxRiverExcess) maxRiverExcess = ex;
-        const def = ys[i] + 0.42 - h;
-        if (def > maxRiverDeficit) maxRiverDeficit = def;
+  // 4. Downward-only river <-> area & river <-> river confluence lowering
+  const lowerRiverDownstream = (r: ResolvedWaterRiver, startIdx: number, targetY: number) => {
+    for (let k = Math.max(0, startIdx); k < r.ys.length; k++) {
+      if (r.ys[k] > targetY) r.ys[k] = targetY;
+      if (k > 0 && r.ys[k] > r.ys[k - 1]) r.ys[k] = r.ys[k - 1];
+    }
+  };
+
+  for (let pass = 0; pass < 3; pass++) {
+    // River <-> Area junctions (lower whichever one is higher; never lift a river!)
+    for (const pr of pendingRivers) {
+      const r = pr.river;
+      if (pr.startArea) {
+        const aY = evalAreaSurfaceY(pr.startArea, r.pts[0].x, r.pts[0].z);
+        if (pr.startArea.kind !== 'sea' && aY > r.ys[0] + 1e-4) {
+          lowerAreaDownTo(pr.startArea, r.ys[0]);
+        } else if (r.ys[0] > aY + 1e-4) {
+          lowerRiverDownstream(r, 0, aY);
+        }
+      }
+      if (pr.endArea) {
+        const last = r.pts.length - 1;
+        const aY = evalAreaSurfaceY(pr.endArea, r.pts[last].x, r.pts[last].z);
+        if (pr.endArea.kind !== 'sea' && aY > r.ys[last] + 1e-4) {
+          lowerAreaDownTo(pr.endArea, r.ys[last]);
+        } else if (r.ys[last] > aY + 1e-4) {
+          r.ys[last] = aY;
+        }
       }
     }
+
+    // River <-> River confluences: find closest crossing/contact and lower the higher one
+    for (let i = 0; i < pendingRivers.length; i++) {
+      for (let j = i + 1; j < pendingRivers.length; j++) {
+        const A = pendingRivers[i].river;
+        const B = pendingRivers[j].river;
+        const touchDist = (A.halfWidthM + B.halfWidthM) * 1.05;
+        const touchSq = touchDist * touchDist;
+        let hitA = -1;
+        let hitB = -1;
+        let bestSq = touchSq;
+        for (let ia = 0; ia < A.pts.length; ia++) {
+          const pa = A.pts[ia];
+          for (let ib = 0; ib < B.pts.length; ib++) {
+            const pb = B.pts[ib];
+            const dx = pa.x - pb.x;
+            const dz = pa.z - pb.z;
+            const d2 = dx * dx + dz * dz;
+            if (d2 < bestSq) {
+              bestSq = d2;
+              hitA = ia;
+              hitB = ib;
+            }
+          }
+        }
+        if (hitA >= 0 && hitB >= 0) {
+          const jY = Math.min(A.ys[hitA], B.ys[hitB]);
+          lowerRiverDownstream(A, hitA, jY);
+          lowerRiverDownstream(B, hitB, jY);
+        }
+      }
+    }
+  }
+
+  // 5. Commit final resolved areas, carve bodies (with valley-widened deep cuts & 0.5 m max raise), and warnings
+  let totalAreas = 0;
+  let totalRivers = 0;
+  for (const pa of pendingAreas) {
+    const { shapeId, manualKind, isSea, area, tileIdx, maxDepth } = pa;
+    tiles[tileIdx].areas.push(area);
+    totalAreas++;
+
+    const maxExcess = measureMaxExcessAboveSurface(
+      area.outer,
+      (wx, wz) => evalAreaSurfaceY(area, wx, wz),
+      sampleHNull,
+      area.inners,
+    );
+    if (maxExcess > MANUAL_DEEP_CUT_WARN_M) {
+      warnings.push({
+        shapeId,
+        code: 'deep_cut',
+        maxCutM: maxExcess,
+        message: `${manualKind} needs a ${Math.round(maxExcess)} m cut (widening banks into a valley).`,
+      });
+    }
+
+    const body = buildAreaCarveBody(area, { maxCutM: 1e6 });
+    body.maxDepthM = maxDepth;
+    body.maxCutM = 1e6;
+    body.uncapped = true;
+    body.allowRaise = true;
+    body.maxRaiseM = MANUAL_MAX_RAISE_M;
+    if (isSea) body.openWorldBounds = world.worldBounds;
+    body.slopeProfile = area.slopeProfile;
+    const bankSlope = maxExcess > MANUAL_DEEP_CUT_WARN_M ? 0.14 : 0.18;
+    body.bankFalloffM = clamp(Math.max(48, maxExcess / bankSlope), 48, 460);
+    allCarveBodies.push(body);
+  }
+
+  for (const pr of pendingRivers) {
+    const { shapeId, manualKind, river, tileIdx } = pr;
+    tiles[tileIdx].rivers.push(river);
+    totalRivers++;
+
+    let maxRiverExcess = 0;
+    for (let i = 0; i < river.pts.length; i++) {
+      const p = river.pts[i];
+      const h = sampleHNull(p.x, p.z);
+      if (h !== null && Number.isFinite(h)) {
+        const ex = h - river.ys[i];
+        if (ex > maxRiverExcess) maxRiverExcess = ex;
+      }
+    }
+    if (maxRiverExcess > MANUAL_DEEP_CUT_WARN_M) {
+      warnings.push({
+        shapeId,
+        code: 'deep_cut',
+        maxCutM: maxRiverExcess,
+        message: `${manualKind} needs a ${Math.round(maxRiverExcess)} m cut (widening banks into a valley).`,
+      });
+    }
+
     const riverBodies = buildRiverCarveBodies(river);
-    const targetBankW = clamp(Math.max(36, maxRiverExcess / 0.18, maxRiverDeficit / 0.12), 36, 220);
+    const bankSlope = maxRiverExcess > MANUAL_DEEP_CUT_WARN_M ? 0.14 : 0.18;
+    const targetBankW = clamp(Math.max(36, maxRiverExcess / bankSlope), 36, 420);
     for (const rb of riverBodies) {
-      rb.halfWidthM = halfWidthM;
+      rb.waterKind = river.kind;
+      rb.halfWidthM = river.halfWidthM;
       rb.bankOuterM = Math.max(rb.bankOuterM, rb.halfWidthM + targetBankW);
       rb.uncapped = true;
       rb.allowRaise = true;
+      rb.maxRaiseM = MANUAL_MAX_RAISE_M;
       allCarveBodies.push(rb);
     }
   }
@@ -1059,7 +1384,17 @@ export function resolveManualWorldWater(
     totalCarveBodies: allCarveBodies.length,
     rejectedImagery: 0,
     rejectedRoadOverlap: 0,
+    warnings,
   };
+}
+
+/** Convenience helper so the Water Editor UI shows live warnings before clicking Generate. */
+export function analyzeWaterDocWarnings(
+  world: WorldData,
+  doc: WaterEditorDocument | null | undefined,
+  reliefScale = 1,
+): WaterWarning[] {
+  return resolveManualWorldWater(world, doc, reliefScale).warnings ?? [];
 }
 
 export interface ExactWaterMeshData {
@@ -1263,8 +1598,9 @@ export function buildExactRiverMeshData(river: ResolvedWaterRiver): ExactWaterMe
   const flow = new Float32Array(vertCount);
   const idx = new Uint32Array((n - 1) * 12);
 
-  // Tuck ribbon edge slightly into the raised shoreline bank so no edge hangs in mid-air
-  const halfW = river.halfWidthM + 1.5;
+  // Tuck ribbon edge slightly into the bank (scaled down for narrow streams so width stays accurate)
+  const tuckM = Math.min(1.5, Math.max(0.45, river.halfWidthM * 0.45));
+  const halfW = river.halfWidthM + tuckM;
   const flowVal = river.kind === 'stream' ? 1.25 : river.kind === 'canal' ? 0.65 : 1.0;
   let dist = 0;
 

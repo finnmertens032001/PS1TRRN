@@ -10,11 +10,9 @@ import type { WaterKind } from '../data/types';
 import {
   computeWaterCarveDeltaIndexed,
   createWaterCarveIndex,
-  evalAreaSurfaceY,
-  pointInRingXZ,
+  evalWaterFieldAt,
   type WaterCarveBody,
   type WaterCarveIndex,
-  type XZPt,
 } from '../terrain/waterModel';
 
 export const BEACH_TEX_SIZE = 256;
@@ -82,23 +80,23 @@ export const BEACH_PROFILES: Readonly<Record<BeachType, BeachProfile>> = {
   },
   pebble: {
     type: 'pebble',
-    dryRgb: [142, 134, 118],
-    wetRgb: [76, 74, 68],
-    accentRgb: [108, 102, 92],
-    widthM: 34,
-    maxHeightAboveWaterM: 7.5,
+    dryRgb: [148, 136, 114],
+    wetRgb: [82, 74, 62],
+    accentRgb: [116, 106, 88],
+    widthM: 30,
+    maxHeightAboveWaterM: 7.0,
     grainStrength: 0.36,
-    wobbleM: 4.2,
+    wobbleM: 5.5,
   },
   stone: {
     type: 'stone',
-    dryRgb: [116, 112, 104],
-    wetRgb: [64, 64, 62],
-    accentRgb: [86, 84, 78],
+    dryRgb: [124, 114, 98],
+    wetRgb: [68, 63, 56],
+    accentRgb: [94, 86, 74],
     widthM: 28,
-    maxHeightAboveWaterM: 8.5,
-    grainStrength: 0.32,
-    wobbleM: 3.4,
+    maxHeightAboveWaterM: 8.0,
+    grainStrength: 0.34,
+    wobbleM: 4.8,
   },
   mud: {
     type: 'mud',
@@ -213,45 +211,6 @@ function valueNoiseSigned(wx: number, wz: number, scaleM: number): number {
   return (ab + (cd - ab) * sz) * 2 - 1;
 }
 
-function distSqToSegment(px: number, pz: number, ax: number, az: number, bx: number, bz: number): number {
-  const abx = bx - ax;
-  const abz = bz - az;
-  const lenSq = abx * abx + abz * abz;
-  let t = 0;
-  if (lenSq > 1e-8) {
-    t = ((px - ax) * abx + (pz - az) * abz) / lenSq;
-    if (t < 0) t = 0;
-    else if (t > 1) t = 1;
-  }
-  const dx = px - (ax + abx * t);
-  const dz = pz - (az + abz * t);
-  return dx * dx + dz * dz;
-}
-
-function minEdgeDistXZ(px: number, pz: number, ring: ReadonlyArray<XZPt>, maxDist: number): number {
-  let best = maxDist * maxDist;
-  const n = ring.length;
-  for (let i = 0; i < n; i++) {
-    const a = ring[i];
-    const b = ring[(i + 1) % n];
-    const sMinX = a.x < b.x ? a.x : b.x;
-    const sMaxX = a.x > b.x ? a.x : b.x;
-    if (px < sMinX - maxDist || px > sMaxX + maxDist) continue;
-    const sMinZ = a.z < b.z ? a.z : b.z;
-    const sMaxZ = a.z > b.z ? a.z : b.z;
-    if (pz < sMinZ - maxDist || pz > sMaxZ + maxDist) continue;
-    const dSq = distSqToSegment(px, pz, a.x, a.z, b.x, b.z);
-    if (dSq < best) best = dSq;
-  }
-  return Math.sqrt(best);
-}
-
-function inferRiverWaterKind(halfWidthM: number): WaterKind {
-  if (halfWidthM >= 4.5) return 'river';
-  if (halfWidthM >= 2.0) return 'stream';
-  return 'drain';
-}
-
 export interface BuildBeachTextureOptions {
   bodies: ReadonlyArray<WaterCarveBody>;
   minX: number;
@@ -290,7 +249,7 @@ export function buildBeachTextureData(opts: BuildBeachTextureOptions): Uint8Arra
   const out = new Uint8Array(texSize * texSize * 4);
   if (bodies.length === 0 || sizeM <= 0) return out;
 
-  const maxSearchM = 52;
+  const maxSearchM = 64;
   const maxX = minX + sizeM;
   const maxZ = minZ + sizeM;
   const carveIdx = opts.carveIndex ?? createWaterCarveIndex(bodies, maxSearchM);
@@ -338,81 +297,12 @@ export function buildBeachTextureData(opts: BuildBeachTextureOptions): Uint8Arra
       const localList = carveIdx.grid.get((gx + 32768) * 65536 + (gz + 32768));
       if (!globalList && !localList) continue;
 
-      let bestAbs = maxSearchM;
-      let bestSigned = maxSearchM;
-      let bestWaterY = 0;
-      let bestKind: WaterKind | null = null;
+      const field = evalWaterFieldAt(wx, wz, carveIdx, maxSearchM);
+      if (!field || field.signedDistM < -9.0) continue;
 
-      const scanList = (list: WaterCarveBody[]) => {
-        for (let i = 0; i < list.length; i++) {
-          const body = list[i];
-          if (body.kind === 'river') {
-            const r = body.halfWidthM + bestAbs;
-            const rMinX = (body.ax < body.bx ? body.ax : body.bx) - r;
-            const rMaxX = (body.ax > body.bx ? body.ax : body.bx) + r;
-            if (wx < rMinX || wx > rMaxX) continue;
-            const rMinZ = (body.az < body.bz ? body.az : body.bz) - r;
-            const rMaxZ = (body.az > body.bz ? body.az : body.bz) + r;
-            if (wz < rMinZ || wz > rMaxZ) continue;
-
-            const abx = body.bx - body.ax;
-            const abz = body.bz - body.az;
-            const lenSq = abx * abx + abz * abz;
-            let t = 0;
-            if (lenSq > 1e-6) {
-              t = ((wx - body.ax) * abx + (wz - body.az) * abz) / lenSq;
-              if (t < 0) t = 0;
-              else if (t > 1) t = 1;
-            }
-            const cx = body.ax + abx * t;
-            const cz = body.az + abz * t;
-            const sd = Math.hypot(wx - cx, wz - cz) - body.halfWidthM;
-            const ad = Math.abs(sd);
-            if (ad < bestAbs) {
-              bestAbs = ad;
-              bestSigned = sd;
-              bestWaterY = body.ay + (body.by - body.ay) * t;
-              bestKind = inferRiverWaterKind(body.halfWidthM);
-            }
-          } else {
-            if (
-              wx < body.minX - bestAbs ||
-              wx > body.maxX + bestAbs ||
-              wz < body.minZ - bestAbs ||
-              wz > body.maxZ + bestAbs
-            ) {
-              continue;
-            }
-            let edgeD = minEdgeDistXZ(wx, wz, body.outer, bestAbs);
-            if (body.inners.length > 0) {
-              for (let h = 0; h < body.inners.length; h++) {
-                const hd = minEdgeDistXZ(wx, wz, body.inners[h], edgeD);
-                if (hd < edgeD) edgeD = hd;
-              }
-            }
-            if (edgeD >= bestAbs) continue;
-            let inside = pointInRingXZ(wx, wz, body.outer);
-            if (inside && body.inners.length > 0) {
-              for (let h = 0; h < body.inners.length; h++) {
-                if (pointInRingXZ(wx, wz, body.inners[h])) {
-                  inside = false;
-                  break;
-                }
-              }
-            }
-            const sd = inside ? -edgeD : edgeD;
-            bestAbs = edgeD;
-            bestSigned = sd;
-            bestWaterY = evalAreaSurfaceY(body, wx, wz);
-            bestKind = body.waterKind;
-          }
-        }
-      };
-
-      if (globalList) scanList(globalList);
-      if (localList) scanList(localList);
-
-      if (bestKind === null || bestSigned < -9.0) continue;
+      const bestSigned = field.signedDistM;
+      const bestWaterY = field.surfaceY;
+      const bestKind = field.waterKind;
 
       const baseH = getH(x, z);
       const slopeDeg = estimateSlope(x, z);
@@ -427,40 +317,44 @@ export function buildBeachTextureData(opts: BuildBeachTextureOptions): Uint8Arra
       });
       const profile = BEACH_PROFILES[beachType];
 
-      // Organic shoreline wobble so beach edge breaks up straight grid lines
+      // Vary beach width naturally across the shore so there is never a uniform stripe/rim
+      const localWidthM = profile.widthM * field.beachWidthFactor;
       const wobble =
         valueNoiseSigned(wx, wz, 22) * profile.wobbleM +
-        valueNoiseSigned(wx + 97, wz - 43, 9) * (profile.wobbleM * 0.35);
+        valueNoiseSigned(wx + 97, wz - 43, 9) * (profile.wobbleM * 0.42);
       const effDist = bestSigned + wobble;
 
-      if (effDist > profile.widthM) continue;
+      if (effDist > localWidthM) continue;
 
       // Measure height above water using the CARVED surface so sloped coasts still get a beach & tree setback
       const carveDelta = computeWaterCarveDeltaIndexed(wx, wz, baseH, carveIdx);
       const effectiveH = baseH - carveDelta;
       const aboveWaterM = Math.max(0, effectiveH - bestWaterY);
-      const maxH = profile.maxHeightAboveWaterM * 1.25;
-      const heightFade = 1 - smoothstep01((aboveWaterM - maxH * 0.55) / (maxH * 0.65));
+      const maxH = profile.maxHeightAboveWaterM * (1.05 + 0.35 * field.beachWidthFactor);
+      const heightFade = 1 - smoothstep01((aboveWaterM - maxH * 0.52) / (maxH * 0.68));
       if (heightFade <= 0.01) continue;
 
+      // Fade steep rock-cut slopes smoothly back into natural terrain/cliff texture instead of grey band
+      const steepFade = 1 - smoothstep01((slopeDeg - 19) / 14);
       let alpha: number;
       if (bestSigned <= 0) {
         // Shallow submerged shore stays painted and fades into dark deep bed
-        alpha = 1 - smoothstep01((-bestSigned - 2.0) / 7.0);
+        alpha = 1 - smoothstep01((-bestSigned - 1.8) / 7.2);
       } else {
-        const edgeStart = profile.widthM * 0.68;
-        alpha = 1 - smoothstep01((effDist - edgeStart) / Math.max(1.0, profile.widthM - edgeStart));
+        const edgeStart = localWidthM * 0.46;
+        alpha = 1 - smoothstep01((effDist - edgeStart) / Math.max(1.0, localWidthM - edgeStart));
       }
-      alpha = Math.min(1, alpha * 1.15) * heightFade;
+      alpha = Math.min(1, alpha * 1.1) * heightFade * (bestSigned <= 0 ? 1.0 : Math.max(0.28, steepFade));
       if (alpha <= 0.01) continue;
 
       // Wetness peaks right at/below waterline and dries up smoothly across the swash zone
       const wetness = bestSigned <= 0
         ? 1.0
-        : 1 - smoothstep01(bestSigned / Math.max(2.0, profile.widthM * 0.42));
+        : 1 - smoothstep01(bestSigned / Math.max(1.8, localWidthM * 0.36));
 
       const speckle = (hash2(Math.floor(wx * 0.25), Math.floor(wz * 0.25)) - 0.5) * 2 * profile.grainStrength;
-      const accentMix = clamp01(hash2(x + 17, z + 53) * 0.55);
+      const macroVar = valueNoiseSigned(wx - 37.2, wz + 61.8, 34) * 0.5 + 0.5;
+      const accentMix = clamp01(hash2(x + 17, z + 53) * 0.45 + macroVar * 0.35);
 
       const dR = profile.dryRgb[0] + (profile.accentRgb[0] - profile.dryRgb[0]) * accentMix;
       const dG = profile.dryRgb[1] + (profile.accentRgb[1] - profile.dryRgb[1]) * accentMix;

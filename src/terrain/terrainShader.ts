@@ -10,6 +10,13 @@ import * as THREE from 'three';
 import type { PsxSharedUniforms } from '../style/psxShaderChunks';
 import type { GroundDetailTextureSet } from '../textures/groundDetail';
 
+export interface TerrainUvOptions {
+  /** True when geometry supplies a `uvTile` attribute mapping to the parent z13 tile. */
+  useTileUvAttr?: boolean;
+  /** True when `beachMap` is cropped to the cell's local [0,1] UV instead of tile-wide UV. */
+  beachUsesLocalUv?: boolean;
+}
+
 export function createTerrainMaterial(
   satTex: THREE.Texture,
   grimeMap: THREE.Texture,
@@ -21,6 +28,7 @@ export function createTerrainMaterial(
   waterBedMap?: THREE.Texture | null,
   beachMap?: THREE.Texture | null,
   groundDetail?: GroundDetailTextureSet | null,
+  uvOpts?: TerrainUvOptions,
 ): THREE.MeshLambertMaterial {
   const mat = new THREE.MeshLambertMaterial({
     map: satTex,
@@ -33,8 +41,12 @@ export function createTerrainMaterial(
   const hasWaterBed = Boolean(waterBedMap);
   const hasBeach = Boolean(beachMap);
   const hasDetail = Boolean(groundDetail);
+  const useTileUvAttr = Boolean(uvOpts?.useTileUvAttr);
+  const beachUsesLocalUv = Boolean(uvOpts?.beachUsesLocalUv);
+  const tileUvExpr = useTileUvAttr ? 'vTileUv' : 'vMapUv';
+  const beachUvExpr = beachUsesLocalUv ? 'vMapUv' : tileUvExpr;
   mat.customProgramCacheKey = () =>
-    `psx-terrain-v10-${hasForest ? 'f1' : 'f0'}-${hasWaterBed ? 'w1' : 'w0'}-${hasBeach ? 'b1' : 'b0'}-${hasDetail ? 'd1' : 'd0'}`;
+    `psx-terrain-v11-${hasForest ? 'f1' : 'f0'}-${hasWaterBed ? 'w1' : 'w0'}-${hasBeach ? 'b1' : 'b0'}-${hasDetail ? 'd1' : 'd0'}-${useTileUvAttr ? 't1' : 't0'}-${beachUsesLocalUv ? 'bl1' : 'bl0'}`;
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGrimeMap = { value: grimeMap };
@@ -81,6 +93,7 @@ export function createTerrainMaterial(
         `#include <common>
         uniform vec2 uResolution;
         uniform float uSnapEnabled;
+        ${useTileUvAttr ? 'attribute vec2 uvTile;\nvarying vec2 vTileUv;' : ''}
         varying vec3 vTerrainWorldPos;
         varying vec3 vTerrainWorldNormal;
         varying vec3 vPsxTerrainAffine;`,
@@ -90,6 +103,7 @@ export function createTerrainMaterial(
         `#include <project_vertex>
         vTerrainWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
         vTerrainWorldNormal = normalize(mat3(modelMatrix) * objectNormal);
+        ${useTileUvAttr ? 'vTileUv = uvTile;' : ''}
         if (uSnapEnabled > 0.5) {
           vec2 grid = max(uResolution * 0.5, vec2(64.0));
           vec4 sn = gl_Position;
@@ -162,6 +176,7 @@ export function createTerrainMaterial(
         }`
             : ''
         }
+        ${useTileUvAttr ? 'varying vec2 vTileUv;' : ''}
         varying vec3 vTerrainWorldPos;
         varying vec3 vTerrainWorldNormal;
         varying vec3 vPsxTerrainAffine;`,
@@ -176,9 +191,9 @@ export function createTerrainMaterial(
             satUv = mix(vMapUv, aff, 0.45);
           }
           vec4 sampledDiffuseColor = texture2D( map, satUv );
-          ${hasForest ? 'float fDen = texture2D(uForestDensityMap, vMapUv).r;' : 'float fDen = 0.0;'}
-          ${hasWaterBed ? 'float wDepth = texture2D(uWaterBedMap, vMapUv).r;' : 'float wDepth = 0.0;'}
-          ${hasBeach ? 'vec4 beachSample = texture2D(uBeachMap, vMapUv);\nfloat bAlpha = beachSample.a;' : 'float bAlpha = 0.0;'}
+          ${hasForest ? `float fDen = texture2D(uForestDensityMap, ${tileUvExpr}).r;` : 'float fDen = 0.0;'}
+          ${hasWaterBed ? `float wDepth = texture2D(uWaterBedMap, ${tileUvExpr}).r;` : 'float wDepth = 0.0;'}
+          ${hasBeach ? `vec4 beachSample = texture2D(uBeachMap, ${beachUvExpr});\nfloat bAlpha = beachSample.a;` : 'float bAlpha = 0.0;'}
           float camDist = length(vTerrainWorldPos - uCameraPos);
           float slope = 1.0 - clamp(vTerrainWorldNormal.y, 0.0, 1.0);
           float altRatio = clamp(vTerrainWorldPos.y / max(uTreeLineM, 100.0), 0.0, 1.25);

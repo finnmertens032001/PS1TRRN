@@ -248,12 +248,14 @@ export class WaterSystem {
           if (glintDist < 600.0 && uGlintStrength > 0.02) {
             vec3 viewDirW = normalize(cameraPosition - vWaterWorldPos);
             vec3 halfVec = normalize(normalize(uSunDir) + viewDirW);
-            float spec = pow(max(halfVec.y, 0.0), 64.0);
-            vec2 cell = floor(vWaterWorldPos.xz * 0.85);
-            float sparkle = fract(sin(dot(cell + floor(uWaterTime * 6.0) * 0.37, vec2(12.9898, 78.233))) * 43758.5453);
-            float distFade = 1.0 - smoothstep(420.0, 600.0, glintDist);
-            float glint = step(0.92 - spec * 0.38, sparkle) * step(0.08, spec) * uGlintStrength * distFade;
-            outgoingLight += uSunColor * glint * 1.1;
+            float spec = pow(max(halfVec.y, 0.0), 96.0);
+            // Distance-scaled sparkle cell: fine specks up close (~6-10 cm), never huge white blocks
+            float cellSize = clamp(glintDist * 0.006, 0.06, 1.4);
+            vec2 cell = floor(vWaterWorldPos.xz / cellSize);
+            float sparkle = fract(sin(dot(cell + floor(uWaterTime * 5.0) * 0.37, vec2(12.9898, 78.233))) * 43758.5453);
+            float distFade = 1.0 - smoothstep(320.0, 600.0, glintDist);
+            float glint = smoothstep(0.95 - spec * 0.16, 0.995, sparkle) * smoothstep(0.06, 0.45, spec) * uGlintStrength * distFade;
+            outgoingLight += uSunColor * glint * 0.45;
           }
           #include <opaque_fragment>`,
         );

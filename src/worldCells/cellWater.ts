@@ -34,6 +34,14 @@ export interface TileResolvedWater {
   samplePreCarveH: (wx: number, wz: number) => number | null;
 }
 
+export interface WaterWarning {
+  shapeId: string;
+  code: 'deep_cut' | 'high_inland_sea' | 'self_intersection';
+  message: string;
+  maxCutM?: number;
+  minElevM?: number;
+}
+
 export interface ResolvedWorldWater {
   tiles: TileResolvedWater[];
   carveIndex: WaterCarveIndex | null;
@@ -43,6 +51,7 @@ export interface ResolvedWorldWater {
   totalCarveBodies: number;
   rejectedImagery: number;
   rejectedRoadOverlap: number;
+  warnings?: WaterWarning[];
 }
 
 export interface ResolveWorldWaterOptions {

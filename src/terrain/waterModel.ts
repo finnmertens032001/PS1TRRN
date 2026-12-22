@@ -1888,9 +1888,17 @@ export function evalAreaSurfaceY(
   return sp.ys[i0] + (sp.ys[i1] - sp.ys[i0]) * (f - i0);
 }
 
+/** Rim edge offset above waterY so water mesh edges tuck cleanly under the bank. */
+export const MANUAL_RIM_EDGE_OFFSET_M = 0.08;
+/** Strict cap on how far manual water carving may raise low ground (only to close tiny gaps). */
+export const MANUAL_MAX_RAISE_M = 0.5;
+/** Cut depth above which banks widen into a valley and the editor shows a warning. */
+export const MANUAL_DEEP_CUT_WARN_M = 8.0;
+
 export interface RiverCarveBody {
   kind: 'river';
   id: number;
+  waterKind?: WaterKind;
   ax: number;
   az: number;
   ay: number;
@@ -1902,8 +1910,10 @@ export interface RiverCarveBody {
   depthM: number;
   /** Manual water mode: never cap cut depth or fade out inside the channel. */
   uncapped?: boolean;
-  /** Manual water mode: allow raising low ground into a natural bank above waterY. */
+  /** Manual water mode: allow raising low ground slightly (strictly capped by maxRaiseM). */
   allowRaise?: boolean;
+  /** Maximum meters terrain may be raised to close tiny gaps (defaults to MANUAL_MAX_RAISE_M). */
+  maxRaiseM?: number;
 }
 
 export interface AreaCarveBody {
@@ -1917,8 +1927,10 @@ export interface AreaCarveBody {
   steep?: boolean;
   /** Manual water mode: never cap cut depth or fade out inside the water shape. */
   uncapped?: boolean;
-  /** Manual water mode: allow raising low ground into a natural bank above waterY. */
+  /** Manual water mode: allow raising low ground slightly (strictly capped by maxRaiseM). */
   allowRaise?: boolean;
+  /** Maximum meters terrain may be raised to close tiny gaps (defaults to MANUAL_MAX_RAISE_M). */
+  maxRaiseM?: number;
   /** Optional world bounds along which sea/ocean edges remain open (no raised dike at map edge). */
   openWorldBounds?: { minX: number; maxX: number; minZ: number; maxZ: number };
   /** Optional valley-following downstream slope profile (for wide_river polygons). */
@@ -2006,6 +2018,178 @@ export interface WaterCarveIndex {
 
 function packCellKey(gx: number, gz: number): number {
   return (gx + 32768) * 65536 + (gz + 32768);
+}
+
+function fieldHash2(ix: number, iz: number): number {
+  let n = Math.imul(ix, 374761393) ^ Math.imul(iz, 668265263);
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+}
+
+function fieldNoiseSigned(wx: number, wz: number, scaleM: number): number {
+  const gx = wx / scaleM;
+  const gz = wz / scaleM;
+  const ix = Math.floor(gx);
+  const iz = Math.floor(gz);
+  const fx = gx - ix;
+  const fz = gz - iz;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sz = fz * fz * (3 - 2 * fz);
+  const a = fieldHash2(ix, iz);
+  const b = fieldHash2(ix + 1, iz);
+  const c = fieldHash2(ix, iz + 1);
+  const d = fieldHash2(ix + 1, iz + 1);
+  const ab = a + (b - a) * sx;
+  const cd = c + (d - c) * sx;
+  return (ab + (cd - ab) * sz) * 2 - 1;
+}
+
+/** Deterministic world-space multiplier (~0.65..1.45) so beach widths vary naturally. */
+export function beachWidthNoiseFactor(wx: number, wz: number): number {
+  const n1 = fieldNoiseSigned(wx + 19.3, wz - 41.7, 52);
+  const n2 = fieldNoiseSigned(wx - 73.1, wz + 28.4, 21);
+  return Math.max(0.65, Math.min(1.45, 1.0 + n1 * 0.32 + n2 * 0.14));
+}
+
+export interface WaterFieldSample {
+  /** Signed distance to nearest shoreline in metres (< 0 inside water, > 0 on land). */
+  signedDistM: number;
+  /** Water surface elevation at the nearest shoreline / interior point. */
+  surfaceY: number;
+  /** Classified water kind of the governing body. */
+  waterKind: WaterKind;
+  /** Governing carve body. */
+  body: WaterCarveBody;
+  /** Nominal center/basin depth of the governing body. */
+  depthM: number;
+  /** Organic beach width factor (0.55..1.45) shared across beaches & shore styling. */
+  beachWidthFactor: number;
+  /** Bank blend width outside the shoreline (metres). */
+  bankWidthM: number;
+}
+
+function inferRiverKindFromHalfWidth(halfWidthM: number): WaterKind {
+  if (halfWidthM >= 4.5) return 'river';
+  if (halfWidthM >= 2.0) return 'stream';
+  return 'drain';
+}
+
+/**
+ * Shared shoreline query used identically by carving, beach generation, and vegetation exclusion.
+ * Returns null if no water body lies within `maxSearchM` of (wx, wz).
+ */
+export function evalWaterFieldAt(
+  wx: number,
+  wz: number,
+  index: WaterCarveIndex,
+  maxSearchM = 72,
+): WaterFieldSample | null {
+  if (
+    index.bodies.length === 0 ||
+    wx < index.minX - maxSearchM ||
+    wx > index.maxX + maxSearchM ||
+    wz < index.minZ - maxSearchM ||
+    wz > index.maxZ + maxSearchM
+  ) {
+    return null;
+  }
+
+  let bestAbs = maxSearchM;
+  let bestSigned = maxSearchM;
+  let bestWaterY = 0;
+  let bestKind: WaterKind | null = null;
+  let bestBody: WaterCarveBody | null = null;
+  let bestDepth = 0;
+  let bestBankW = 0;
+
+  const scan = (list: ReadonlyArray<WaterCarveBody>) => {
+    for (let i = 0; i < list.length; i++) {
+      const body = list[i];
+      if (body.kind === 'river') {
+        const r = body.halfWidthM + bestAbs;
+        const rMinX = (body.ax < body.bx ? body.ax : body.bx) - r;
+        const rMaxX = (body.ax > body.bx ? body.ax : body.bx) + r;
+        if (wx < rMinX || wx > rMaxX) continue;
+        const rMinZ = (body.az < body.bz ? body.az : body.bz) - r;
+        const rMaxZ = (body.az > body.bz ? body.az : body.bz) + r;
+        if (wz < rMinZ || wz > rMaxZ) continue;
+
+        const abx = body.bx - body.ax;
+        const abz = body.bz - body.az;
+        const lenSq = abx * abx + abz * abz;
+        let t = 0;
+        if (lenSq > 1e-6) {
+          t = ((wx - body.ax) * abx + (wz - body.az) * abz) / lenSq;
+          if (t < 0) t = 0;
+          else if (t > 1) t = 1;
+        }
+        const cx = body.ax + abx * t;
+        const cz = body.az + abz * t;
+        const sd = Math.hypot(wx - cx, wz - cz) - body.halfWidthM;
+        const ad = Math.abs(sd);
+        if (ad < bestAbs) {
+          bestAbs = ad;
+          bestSigned = sd;
+          bestWaterY = body.ay + (body.by - body.ay) * t;
+          bestKind = body.waterKind ?? inferRiverKindFromHalfWidth(body.halfWidthM);
+          bestBody = body;
+          bestDepth = body.depthM;
+          bestBankW = Math.max(1, body.bankOuterM - body.halfWidthM);
+        }
+      } else {
+        if (
+          wx < body.minX - bestAbs ||
+          wx > body.maxX + bestAbs ||
+          wz < body.minZ - bestAbs ||
+          wz > body.maxZ + bestAbs
+        ) {
+          continue;
+        }
+        let edgeD = minEdgeDistXZ(wx, wz, body.outer, bestAbs);
+        if (body.inners.length > 0) {
+          for (let h = 0; h < body.inners.length; h++) {
+            const hd = minEdgeDistXZ(wx, wz, body.inners[h], edgeD);
+            if (hd < edgeD) edgeD = hd;
+          }
+        }
+        if (edgeD >= bestAbs) continue;
+        let inside = pointInRingXZ(wx, wz, body.outer);
+        if (inside && body.inners.length > 0) {
+          for (let h = 0; h < body.inners.length; h++) {
+            if (pointInRingXZ(wx, wz, body.inners[h])) {
+              inside = false;
+              break;
+            }
+          }
+        }
+        bestAbs = edgeD;
+        bestSigned = inside ? -edgeD : edgeD;
+        bestWaterY = evalAreaSurfaceY(body, wx, wz);
+        bestKind = body.waterKind;
+        bestBody = body;
+        bestDepth = body.maxDepthM;
+        bestBankW = body.bankFalloffM;
+      }
+    }
+  };
+
+  const globalList = index.grid.get(-1);
+  if (globalList) scan(globalList);
+  const localList = index.grid.get(
+    packCellKey(Math.floor(wx / index.cellSizeM), Math.floor(wz / index.cellSizeM)),
+  );
+  if (localList) scan(localList);
+
+  if (!bestBody || !bestKind) return null;
+  return {
+    signedDistM: bestSigned,
+    surfaceY: bestWaterY,
+    waterKind: bestKind,
+    body: bestBody,
+    depthM: bestDepth,
+    beachWidthFactor: beachWidthNoiseFactor(wx, wz),
+    bankWidthM: bestBankW,
+  };
 }
 
 /** Builds a lightweight spatial grid index over water carve bodies for O(1) per-vertex queries. */
@@ -2130,18 +2314,20 @@ function evalCarveAgainstList(
 
       const waterY = body.ay + (body.by - body.ay) * t;
       if (body.uncapped) {
-        const edgeBedDepth = Math.max(0.85, body.depthM * 0.55);
+        const edgeBedDepth = Math.max(0.75, body.depthM * 0.45);
         const centerDepth = Math.max(2.35, body.depthM * 1.15);
+        const maxRaise = body.maxRaiseM ?? MANUAL_MAX_RAISE_M;
+        const rimEdgeY = waterY + MANUAL_RIM_EDGE_OFFSET_M;
+        const rimCrestY = waterY + Math.min(0.42, maxRaise);
         if (d <= body.halfWidthM) {
           state.insideAnyWater = true;
           const rNorm = d / Math.max(0.5, body.halfWidthM);
           const bedDepth = edgeBedDepth + (centerDepth - edgeBedDepth) * (1 - rNorm * rNorm);
           const distFromRim = body.halfWidthM - d;
-          const rimSlopeW = Math.min(2.2, body.halfWidthM * 0.25);
+          const rimSlopeW = Math.min(2.6, Math.max(0.6, body.halfWidthM * 0.32));
           let riverTarget: number;
           if (body.allowRaise && distFromRim < rimSlopeW) {
             const u = distFromRim / Math.max(0.25, rimSlopeW);
-            const rimEdgeY = waterY + 0.12;
             riverTarget = rimEdgeY + (waterY - bedDepth - rimEdgeY) * smoothstep01(u);
           } else {
             riverTarget = waterY - bedDepth;
@@ -2153,14 +2339,12 @@ function evalCarveAgainstList(
           const distOut = d - body.halfWidthM;
           const maxBankW = Math.max(1, body.bankOuterM - body.halfWidthM);
           if (body.allowRaise) {
-            const crestDist = Math.min(maxBankW * 0.45, 11.0);
-            const bankH = 0.42;
-            const rimEdgeY = waterY + 0.12;
-            const rimCrestY = waterY + bankH;
-            // Lower high ground gently down to the shoreline rim (natural valley bank, no steep ditch wall)
+            const crestDist = Math.min(maxBankW * 0.35, 10.0);
+            // Lower high ground gently down to the shoreline rim (natural valley bank; widen when deep cut > 8 m)
             if (baseH > rimEdgeY) {
               const above = baseH - waterY;
-              const effCutW = Math.min(maxBankW, Math.max(Math.min(maxBankW, 24), above / 0.18));
+              const targetSlope = above > MANUAL_DEEP_CUT_WARN_M ? 0.14 : 0.18;
+              const effCutW = Math.min(maxBankW, Math.max(Math.min(maxBankW, 26), above / targetSlope));
               if (distOut < effCutW) {
                 const u = distOut / Math.max(0.5, effCutW);
                 const cutTarget = rimEdgeY + (baseH - rimEdgeY) * smoothstep01(u);
@@ -2169,7 +2353,7 @@ function evalCarveAgainstList(
                 }
               }
             }
-            // Raise low ground gently into a natural low bank strictly ABOVE waterY
+            // Raise low ground STRICTLY <= maxRaiseM (0.5 m) only to close tiny shoreline gaps
             if (baseH < rimCrestY) {
               let neededY: number;
               if (distOut <= crestDist) {
@@ -2179,7 +2363,7 @@ function evalCarveAgainstList(
                 const below = rimCrestY - baseH;
                 const backSlopeW = Math.min(
                   Math.max(1, maxBankW - crestDist),
-                  Math.max(20, below / 0.12),
+                  Math.max(18, below / 0.10),
                 );
                 const dBack = distOut - crestDist;
                 if (dBack < backSlopeW) {
@@ -2189,13 +2373,15 @@ function evalCarveAgainstList(
                   neededY = baseH;
                 }
               }
-              if (neededY > baseH && neededY > state.raisedTarget) {
-                state.raisedTarget = neededY;
+              const cappedY = Math.min(neededY, baseH + maxRaise);
+              if (cappedY > baseH && cappedY > state.raisedTarget) {
+                state.raisedTarget = cappedY;
               }
             }
           } else {
             const aboveRiver = Math.max(0, baseH - waterY);
-            const effBankW = Math.min(maxBankW, Math.max(Math.min(maxBankW, 22), aboveRiver / 0.18));
+            const targetSlope = aboveRiver > MANUAL_DEEP_CUT_WARN_M ? 0.14 : 0.18;
+            const effBankW = Math.min(maxBankW, Math.max(Math.min(maxBankW, 24), aboveRiver / targetSlope));
             if (distOut >= effBankW) continue;
             const u = distOut / Math.max(0.5, effBankW);
             const edgeBed = waterY - edgeBedDepth;
@@ -2268,43 +2454,45 @@ function evalCarveAgainstList(
       }
 
       if (body.uncapped) {
+        const maxRaise = body.maxRaiseM ?? MANUAL_MAX_RAISE_M;
+        const rimEdgeY = effWaterY + MANUAL_RIM_EDGE_OFFSET_M;
+        const rimCrestY = effWaterY + Math.min(0.45, maxRaise);
         if (body.allowRaise && edgeD <= 0.15) {
           // Exact polygon boundary vertex (immune to ray-casting tie-breaking on corners):
           // embed right inside the shoreline rim so no water edge hangs above ground.
           const openSeaEdge = isNearOpenBorder(wx, wz, body.openWorldBounds, 18);
           if (!openSeaEdge) {
-            const rimEdgeY = effWaterY + 0.12;
             if (baseH > rimEdgeY && rimEdgeY < state.loweredTarget) {
               state.loweredTarget = rimEdgeY;
-            } else if (baseH < rimEdgeY && rimEdgeY > state.raisedTarget) {
-              state.raisedTarget = rimEdgeY;
+            } else if (baseH < rimEdgeY) {
+              const cappedY = Math.min(rimEdgeY, baseH + maxRaise);
+              if (cappedY > state.raisedTarget) state.raisedTarget = cappedY;
             }
             continue;
           }
         }
         if (inside) {
           state.insideAnyWater = true;
-          const bowlDepth = Math.min(body.maxDepthM, 0.55 + edgeD * 0.065);
+          const bowlDepth = Math.min(body.maxDepthM, 0.55 + edgeD * 0.068);
+          const rimW = 2.6;
           const areaTarget =
-            body.allowRaise && edgeD < 2.2 && !isNearOpenBorder(wx, wz, body.openWorldBounds, 18)
-              ? effWaterY + 0.12 + (effWaterY - bowlDepth - (effWaterY + 0.12)) * smoothstep01(edgeD / 2.2)
+            body.allowRaise && edgeD < rimW && !isNearOpenBorder(wx, wz, body.openWorldBounds, 18)
+              ? rimEdgeY + (effWaterY - bowlDepth - rimEdgeY) * smoothstep01(edgeD / rimW)
               : effWaterY - bowlDepth;
           if (areaTarget < baseH && areaTarget < state.loweredTarget) {
             state.loweredTarget = areaTarget;
           }
         } else if (body.allowRaise) {
           const openSeaEdge = isNearOpenBorder(wx, wz, body.openWorldBounds, 18);
-          const bankH = body.waterKind === 'sea' ? 0.75 : 0.55;
-          const rimEdgeY = effWaterY + 0.12;
-          const rimCrestY = effWaterY + bankH;
-          const crestDist = Math.min(body.bankFalloffM * 0.35, 10.0);
+          const crestDist = Math.min(body.bankFalloffM * 0.30, 10.0);
 
-          // Lower high ground gently down to the shoreline rim
+          // Lower high ground gently down to the shoreline rim (widen into valley when cut > 8 m)
           if (baseH > rimEdgeY && edgeD < body.bankFalloffM) {
             const above = Math.max(0, baseH - effWaterY);
+            const targetSlope = above > MANUAL_DEEP_CUT_WARN_M ? 0.14 : 0.18;
             const effCutBank = Math.min(
               body.bankFalloffM,
-              Math.max(Math.min(body.bankFalloffM, 32), above / 0.18),
+              Math.max(Math.min(body.bankFalloffM, 30), above / targetSlope),
             );
             if (edgeD < effCutBank) {
               const u = edgeD / Math.max(1, effCutBank);
@@ -2315,7 +2503,7 @@ function evalCarveAgainstList(
             }
           }
 
-          // Raise low inland ground (and islands/holes) into a gentle natural bank ABOVE waterY
+          // Raise low inland ground (and islands/holes) STRICTLY <= maxRaiseM (0.5 m) to close tiny gaps
           if (!openSeaEdge && baseH < rimCrestY && edgeD < body.bankFalloffM) {
             let neededY: number;
             if (edgeD <= crestDist) {
@@ -2325,7 +2513,7 @@ function evalCarveAgainstList(
               const below = rimCrestY - baseH;
               const backSlopeW = Math.min(
                 Math.max(1, body.bankFalloffM - crestDist),
-                Math.max(26, below / 0.12),
+                Math.max(20, below / 0.10),
               );
               const dBack = edgeD - crestDist;
               if (dBack < backSlopeW) {
@@ -2335,15 +2523,17 @@ function evalCarveAgainstList(
                 neededY = baseH;
               }
             }
-            if (neededY > baseH && neededY > state.raisedTarget) {
-              state.raisedTarget = neededY;
+            const cappedY = Math.min(neededY, baseH + maxRaise);
+            if (cappedY > baseH && cappedY > state.raisedTarget) {
+              state.raisedTarget = cappedY;
             }
           }
         } else {
           const aboveWater = Math.max(0, baseH - effWaterY);
+          const targetSlope = aboveWater > MANUAL_DEEP_CUT_WARN_M ? 0.14 : 0.18;
           const effBank = Math.min(
             body.bankFalloffM,
-            Math.max(Math.min(body.bankFalloffM, 30), aboveWater / 0.18),
+            Math.max(Math.min(body.bankFalloffM, 30), aboveWater / targetSlope),
           );
           if (edgeD >= effBank) continue;
           const u = edgeD / Math.max(1, effBank);

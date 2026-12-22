@@ -10,12 +10,13 @@
  * - Lat/Lon storage with per-location localStorage autosave + JSON export/import
  */
 
+import { CONFIG } from '../config';
 import { latLonToWorld, parseCoordinates, worldToLatLon, type LatLon } from '../core/geo';
 import { clamp } from '../core/math';
 import type { WorldData } from '../worldBake/types';
 import { sampleWorldHeight } from '../worldCells/cellSlicer';
 import { HistoryStack } from './history';
-import { computeWideRiverAxis } from './manualResolver';
+import { analyzeWaterDocWarnings, computeWideRiverAxis } from './manualResolver';
 import { buildEditorBaseMaps, type EditorBaseMaps } from './renderMaps';
 import { loadWaterDoc, parseWaterDocJson, saveWaterDoc, serializeWaterDoc } from './storage';
 import {
@@ -143,6 +144,7 @@ export class WaterEditor {
   private readonly wandPreviewMeta: HTMLElement;
 
   // Inspector elements
+  private readonly warningsEl: HTMLElement;
   private readonly inspectorBody: HTMLElement;
   private readonly shapeListEl: HTMLElement;
   private readonly saveBadge: HTMLElement;
@@ -487,6 +489,10 @@ export class WaterEditor {
     sidebar.className =
       'flex w-64 shrink-0 flex-col border-l border-[#5f5848] bg-[#171511] text-[10px]';
 
+    this.warningsEl = document.createElement('div');
+    this.warningsEl.className =
+      'hidden border-b border-[#7c5c2e] bg-[#2a1f10] px-2.5 py-1.5 text-[10px] leading-snug text-[#f5cc82]';
+
     const inspHeader = document.createElement('div');
     inspHeader.className =
       'border-b border-[#474236] px-2.5 py-1.5 font-bold uppercase tracking-wider text-[#e8be78]';
@@ -501,7 +507,7 @@ export class WaterEditor {
     this.shapeListEl = document.createElement('div');
     this.shapeListEl.className = 'min-h-0 flex-1 overflow-y-auto p-1.5';
 
-    sidebar.append(inspHeader, this.inspectorBody, listHeader, this.shapeListEl);
+    sidebar.append(this.warningsEl, inspHeader, this.inspectorBody, listHeader, this.shapeListEl);
     main.append(this.canvasWrap, sidebar);
 
     // ---------------- BOTTOM STATUS BAR ----------------
@@ -614,6 +620,7 @@ export class WaterEditor {
     this.updateToolButtons();
     this.updateBaseLayerButtons();
     this.updateUndoRedoButtons();
+    this.refreshWarnings();
     this.refreshInspector();
     this.refreshShapeList();
     this.updateSaveBadge(saved ? `Loaded ${saved.shapes.length} saved` : '0 shapes');
@@ -811,6 +818,7 @@ export class WaterEditor {
     }
     this.updateUndoRedoButtons();
     this.updateToolButtons();
+    this.refreshWarnings();
     this.refreshInspector();
     this.refreshShapeList();
     this.scheduleAutosave();
@@ -1482,6 +1490,46 @@ export class WaterEditor {
     const px = Math.max(24, Math.min(180, Math.round(bestM * this.pxPerMeter)));
     this.scaleBar.style.width = `${px}px`;
     this.scaleLabel.textContent = bestM >= 1000 ? `${bestM / 1000} km` : `${bestM} m`;
+  }
+
+  private refreshWarnings(): void {
+    this.warningsEl.innerHTML = '';
+    if (!this.world || !this.doc || this.history.current.length === 0) {
+      this.warningsEl.classList.add('hidden');
+      return;
+    }
+    const relief = CONFIG.ENABLE_RELIEF_BOOST ? CONFIG.RELIEF_BOOST_SCALE : 1;
+    const warnings = analyzeWaterDocWarnings(
+      this.world,
+      { ...this.doc, shapes: this.history.current },
+      relief,
+    );
+    if (warnings.length === 0) {
+      this.warningsEl.classList.add('hidden');
+      return;
+    }
+    this.warningsEl.classList.remove('hidden');
+    for (const w of warnings.slice(0, 6)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className =
+        'mb-1 block w-full cursor-pointer text-left text-[10px] text-[#f5cc82] hover:text-[#ffe6b0] last:mb-0';
+      btn.textContent = `⚠ ${w.message}`;
+      btn.addEventListener('click', () => {
+        this.selectedShapeId = w.shapeId;
+        this.selectedVertex = null;
+        this.refreshInspector();
+        this.refreshShapeList();
+        this.render();
+      });
+      this.warningsEl.appendChild(btn);
+    }
+    if (warnings.length > 6) {
+      const more = document.createElement('div');
+      more.className = 'text-[9px] text-[#d6a95c]';
+      more.textContent = `+${warnings.length - 6} more warning(s)`;
+      this.warningsEl.appendChild(more);
+    }
   }
 
   private refreshInspector(): void {
